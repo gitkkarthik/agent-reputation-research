@@ -1,5 +1,5 @@
 import { Issuer } from "./issuer.ts";
-import { Witness } from "./witness.ts";
+import { LocalKeySigner, Witness } from "./witness.ts";
 import type { Presentation, TrustPolicy } from "./verifier.ts";
 
 /**
@@ -12,6 +12,8 @@ export class World {
   readonly clock = () => this.now;
   readonly issuers: Issuer[] = [];
   readonly witnesses: Witness[] = [];
+  /** Witness signing keys, held apart from witnesses as a key store would hold them. Seeded: simulation only. */
+  readonly witnessSigners: LocalKeySigner[] = [];
   private readonly published = new Map<string, number>();
 
   constructor(opts: { issuers?: string[]; witnesses?: number } = {}) {
@@ -19,7 +21,9 @@ export class World {
       this.issuers.push(new Issuer(name, { seed: `issuer:${name}`, clock: this.clock }));
     }
     for (let i = 0; i < (opts.witnesses ?? 3); i++) {
-      this.witnesses.push(new Witness(`witness-${i}`, { seed: `witness:${i}`, clock: this.clock }));
+      const signer = LocalKeySigner.fromSeed(`witness:${i}`);
+      this.witnessSigners.push(signer);
+      this.witnesses.push(new Witness(`witness-${i}`, { signer, clock: this.clock }));
     }
   }
 

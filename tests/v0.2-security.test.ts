@@ -241,7 +241,7 @@ describe("AT-07 different-size checkpoints (I3 append-only consistency)", () => 
     assert.equal(kept.length, 1);
     assert.ok(verifyEquivocationProof(kept[0]!));
     // Survives a persist/restore cycle.
-    const restored = new Witness("restored", { seed: "witness:0", clock: w.clock, state: witness.exportState() });
+    const restored = Witness.restore("restored", witness.exportState(), w.witnessSigners[0]!, { clock: w.clock });
     assert.ok(verifyEquivocationProof(restored.evidence()[0]!));
   });
 
@@ -278,11 +278,11 @@ describe("AT-08 witness restart or rollback after losing state", () => {
     for (let i = 0; i < 4; i++) issueOne(shadow);
     return { w, honest, shadow };
   }
-  const restartWithoutState = (w: World, i: number) => new Witness(`witness-${i}`, { seed: `witness:${i}`, clock: w.clock });
+  const restartWithoutState = (w: World, i: number) => new Witness(`witness-${i}`, { signer: w.witnessSigners[i]!, clock: w.clock });
 
   test("a witness restored from persisted state still rejects the fork", () => {
     const { w, shadow } = setup();
-    const restored = new Witness("witness-0", { seed: "witness:0", clock: w.clock, state: w.witnesses[0]!.exportState() });
+    const restored = Witness.restore("witness-0", w.witnesses[0]!.exportState(), w.witnessSigners[0]!, { clock: w.clock });
     assert.throws(() => restored.submit(shadow.checkpoint(S), shadow.extensionProof(S, 0, 4)), WitnessRejection);
   });
 
@@ -315,7 +315,7 @@ describe("AT-08 witness restart or rollback after losing state", () => {
     issueOne(honest, "adverse");
     issueOne(shadow);
     w.publish(honest, S);
-    const rolledBack = new Witness("witness-0", { seed: "witness:0", clock: w.clock, state: snapshot });
+    const rolledBack = Witness.restore("witness-0", snapshot, w.witnessSigners[0]!, { clock: w.clock }); // no rollback guard configured
     rolledBack.submit(shadow.checkpoint(S), shadow.extensionProof(S, 1, 2)); // consistent with its old view
     const r = verifyPresentation({ subject: S, records: shadow.recordsFor(S) }, w.policy({ trustedWitnesses: [rolledBack, w.witnesses[1]!, w.witnesses[2]!] }));
     assert.equal(r.status, "unverifiable");

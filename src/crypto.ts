@@ -16,10 +16,16 @@ export interface KeyPair {
 const PKCS8_ED25519_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
 const SPKI_ED25519_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 
-/** Ed25519 key pair. Pass a seed string to get deterministic keys (used for test vectors). */
-export function generateKeyPair(seed?: string): KeyPair {
+/**
+ * Ed25519 key pair. With `existing`, derives the public key for that private key.
+ * With a seed, deterministic keys (tests and test vectors only). Otherwise random.
+ */
+export function generateKeyPair(seed?: string, existing?: KeyObject): KeyPair {
   let privateKey: KeyObject;
-  if (seed !== undefined) {
+  if (existing !== undefined) {
+    if (existing.type !== "private" || existing.asymmetricKeyType !== "ed25519") throw new TypeError("expected an Ed25519 private key");
+    privateKey = existing;
+  } else if (seed !== undefined) {
     const raw = createHash("sha256").update(`seed:${seed}`).digest();
     privateKey = createPrivateKey({
       key: Buffer.concat([PKCS8_ED25519_PREFIX, raw]),

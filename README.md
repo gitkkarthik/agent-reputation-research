@@ -1,6 +1,6 @@
 # agent-reputation-research
 
-A reference baseline and adversarial test suite for **reputation completeness** and **whitewashing** in agent reputation systems. **Version 0.2**: an experimental research artifact, not production software.
+A reference baseline and adversarial test suite for **reputation completeness** and **whitewashing** in agent reputation systems. **Version 0.2.1**: an experimental research artifact, not production software. All results come from an in-process simulation.
 
 The question: when an agent (or the business behind it) shows you its reputation evidence, can it hide the bad records? And can it get rid of them by starting again under a new identity?
 
@@ -24,7 +24,7 @@ Design, invariants (I1 to I7) and the hash chain vs Merkle tree trade-off: [`doc
 
 ## Results
 
-| Test | Attack | v0.2 |
+| Test | Attack | v0.2.1 |
 |---|---|---|
 | AT-01 | Hide adverse records, or a whole issuer | Detected (`incomplete`) |
 | AT-02 | Drop a sequence number / rewrite an outcome | Detected (`incomplete`) |
@@ -33,6 +33,8 @@ Design, invariants (I1 to I7) and the hash chain vs Merkle tree trade-off: [`doc
 | AT-06 | Issuer withholds its whole log so it reads as empty | Detected (`unverifiable`) |
 | AT-07 | Different-size equivocation (conflicting histories of different lengths) | Detected, portable proof |
 | AT-08 | Witness restarts empty or rolls back, then cosigns a fork | Detected while one trusted witness kept its state |
+| AT-08a–e | Restore witness with wrong key, corrupted state, old state; private key in state | Rejected (old state only with an external monotonic counter) |
+| AT-09 | Quorum laundering: stale cosignatures counted for a newer statement | Detected: quorum counted per exact signed statement |
 | AT-04b | Issuer shows only a clean history to every witness | **Not detected** (limitation) |
 | AT-05 | Abandon the identity and start again | **Not detected**: new identity verifies as complete and clean |
 | RQ3 | Metadata | Witnesses learn which verifier checked which subject; verifier learns exact record count |
@@ -52,7 +54,14 @@ Independent review reported two vulnerabilities in v0.1.0, and four more were fo
 | VULN-E | Newer checkpoint held by a minority of witnesses ignored | `unverifiable` until quorum |
 | VULN-F | Witness cosigned any first checkpoint without history | Full chain from genesis required |
 
-v0.1.0 is tagged in git (`git checkout v0.1.0`).
+### Fixed in v0.2.1
+
+| | v0.2.0 accepted | v0.2.1 |
+|---|---|---|
+| VULN-G | Cosignatures on a stale checkpoint counted towards a newer one with the same size and head (quorum laundering) | Quorum per exact signed statement; own cosignature only, once; freshness on the quorum statement |
+| P1 | Witness restore depended on re-deriving its key from a seed; state unvalidated | Keys via `WitnessSigner`, separate from signed, validated state; key-identity and possession checks; optional external rollback counter |
+
+Earlier versions are tagged in git: `v0.1.0`, `v0.2.0`.
 
 ### Cost (RQ4)
 
@@ -60,17 +69,17 @@ v0.1.0 is tagged in git (`git checkout v0.1.0`).
 
 | Records | Verify time | Presentation size | Witness lookups |
 |---|---|---|---|
-| 11 | ~4 ms | 4 KB | 6 |
-| 105 | ~18 ms | 41 KB | 6 |
-| 1,050 | ~166 ms | 410 KB | 6 |
+| 11 | ~6 ms | 4 KB | 6 |
+| 105 | ~28 ms | 41 KB | 6 |
+| 1,050 | ~167 ms | 410 KB | 6 |
 
 ## Run it
 
-Requires Node.js ≥ 22.18. TypeScript runs directly through Node's type stripping, so there's no build step and no runtime dependencies. `npm install` only adds the type checker.
+Requires Node.js ≥ 22.18.0 (`.nvmrc`, `engines`, `engine-strict`; `npm test` checks it first). TypeScript runs directly through Node's type stripping, so there's no build step and no runtime dependencies. `npm ci` only adds the type checker.
 
 ```sh
-npm install
-npm test             # 85 passing, 0 failing, 1 todo (AT-05 goal)
+npm ci
+npm test             # 98 passing, 0 failing, 1 todo (AT-05 goal)
 npm run typecheck
 npm run vectors      # regenerate test-vectors/vectors.json (deterministic)
 npm run bench:leakage
@@ -89,12 +98,14 @@ src/
   crypto.ts            Ed25519, canonical JSON (JCS subset), strict hex
   evidence.ts          records, checkpoints, hash chain, input validation
   issuer.ts            honest issuer (+ signArbitraryCheckpoint to model a malicious one)
-  witness.ts           consistency-checked cosigning, equivocation evidence, gossip, persistence
+  witness.ts           consistency-checked cosigning, equivocation evidence, gossip,
+                       WitnessSigner key interface, signed and validated state, rollback counter
   verifier.ts          policy validation and completeness verification
   world.ts             deterministic simulation harness
   vectors.ts           test-vector format and static witness replay
   baseline-v0.1/       frozen v0.1.0 verifier and witness, for vulnerability reproduction only
-tests/                 research suite, v0.2 security suite, v0.1 before/after, vectors
+  baseline-v0.2.0/     frozen v0.2.0 verifier, for VULN-G reproduction only
+tests/                 research suite, v0.2 and v0.2.1 security suites, before/after suites, vectors
 scripts/               vector generator, leakage benchmark
 docs/                  protocol design, threat model, limitations, test index
 ```

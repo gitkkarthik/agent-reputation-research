@@ -1,4 +1,4 @@
-# Limitations (v0.2)
+# Limitations (v0.2.1)
 
 These are deliberate and are tested where possible. They define the research gaps. v0.2 is a research baseline, not production software.
 
@@ -20,8 +20,14 @@ These are deliberate and are tested where possible. They define the research gap
 
 9. **Disputes are not modelled.** An adverse record is final in this baseline. Dispute and correction states belong in separate adjudication evidence.
 
-10. **No key rotation or revocation for issuers or witnesses.** A compromised issuer key can sign anything (assumption 1).
+10. **No key rotation or revocation for issuers or witnesses.** A compromised issuer key can sign anything, and a compromised witness key can cosign anything as that witness (assumption 1).
+
+10a. **Witness key management is an interface, not a solution.** `WitnessSigner` separates keys from state, but key storage, backup, recovery and access control belong to whatever implements it. `LocalKeySigner` holds the key in process memory. `LocalKeySigner.fromSeed` is deterministic and for tests only. Witness state export is **not** a key backup.
+
+10b. **Rollback of witness state needs external durable storage.** Without a configured `MonotonicCounter` backed by storage the witness host cannot rewind, restoring an older genuine state succeeds (AT-08e). `InMemoryMonotonicCounter` only simulates this. Witness lookup logs are not part of persisted state.
 
 11. **Clock dependence.** Freshness relies on loosely synchronised clocks (assumption 5).
 
-12. **Simulation only.** Issuers, witnesses and verifiers run in one process. There is no network protocol, transport security, rate limiting or storage engine.
+12. **Simulation only.** Issuers, witnesses and verifiers run in one process. There is no network protocol, transport security, rate limiting or storage engine. Every result in this repository, including the persistence and rollback tests, has been observed only in this simulation.
+
+13. **Availability cost of failing closed.** A checkpoint still propagating to witnesses, a heartbeat that has reached only some witnesses, or a witness holding a larger checkpoint without quorum all make honest subjects `unverifiable` for a while. This is intended, but a deployment would need to tune freshness windows and publishing cadence.

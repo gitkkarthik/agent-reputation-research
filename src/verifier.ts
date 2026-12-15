@@ -1,4 +1,4 @@
-import { isHex } from "./crypto.ts";
+import { canonicalize, isHex, sha256 } from "./crypto.ts";
 import {
   headsFrom,
   recordHash,
@@ -92,6 +92,11 @@ export function validatePolicy(policy: TrustPolicy): string[] {
   return errors;
 }
 
+/** Identifies the exact signed checkpoint statement: every field covered by the issuer's signature. */
+export function statementDigest(cp: Checkpoint): string {
+  return sha256(canonicalize(cp.body));
+}
+
 interface WitnessedView {
   checkpoint: Checkpoint;
   witnesses: Set<string>;
@@ -147,7 +152,10 @@ export function verifyPresentation(p: Presentation, policy: TrustPolicy): Verifi
     };
 
     // 1. Every trusted witness's latest cosigned checkpoint. Invalid answers are ignored, never trusted.
-    const views = new Map<string, WitnessedView>(); // by size:head
+    //    Witnesses are grouped by the exact signed statement: the digest of the full canonical
+    //    checkpoint body (issuer, subject, size, head, issuedAt). A cosignature counts only for
+    //    the body it verifies against, and only once per witness (v0.2.1, VULN-G).
+    const views = new Map<string, WitnessedView>(); // by statementDigest(body)
     for (const w of policy.trustedWitnesses) {
       const res = w.latest(issuer, p.subject, policy.verifierId);
       if (!res) continue;
@@ -156,14 +164,16 @@ export function verifyPresentation(p: Presentation, policy: TrustPolicy): Verifi
         report.reasons.push(`ignored invalid checkpoint from witness ${w.id.slice(0, 12)}…`);
         continue;
       }
-      if (!Array.isArray(res.cosignatures) || !res.cosignatures.some((c) => c.witness === w.id && trusted.has(c.witness) && verifyCosignature(cp.body, c))) {
+      // Only this witness's own cosignature, verified against this exact body. Cosignatures from
+      // other witnesses bundled into the answer are not counted: each witness speaks for itself.
+      const own = Array.isArray(res.cosignatures) ? res.cosignatures.filter((c) => c?.witness === w.id) : [];
+      if (!trusted.has(w.id) || !own.some((c) => verifyCosignature(cp.body, c))) {
         report.reasons.push(`ignored checkpoint without a valid cosignature from witness ${w.id.slice(0, 12)}…`);
         continue;
       }
-      const key = `${cp.body.size}:${cp.body.head}`;
+      const key = statementDigest(cp);
       const v = views.get(key) ?? { checkpoint: cp, witnesses: new Set<string>() };
-      v.witnesses.add(w.id);
-      if (cp.body.issuedAt > v.checkpoint.body.issuedAt) v.checkpoint = cp;
+      v.witnesses.add(w.id); // a Set: a witness never counts twice for one statement
       views.set(key, v);
     }
     const list = [...views.values()];
@@ -175,16 +185,28 @@ export function verifyPresentation(p: Presentation, policy: TrustPolicy): Verifi
       continue;
     }
 
-    // 2. Same-size conflicts are provable from the two signed checkpoints alone.
+    // 2. Same-size, different-head statements are provable from the two signed checkpoints alone.
+    //    (Same size and head with different timestamps is a heartbeat, not a conflict.)
+    const conflicting = new Set<string>();
     for (let i = 0; i < list.length; i++) {
       for (let j = i + 1; j < list.length; j++) {
-        if (list[i]!.checkpoint.body.size === list[j]!.checkpoint.body.size) addProof({ a: list[i]!.checkpoint, b: list[j]!.checkpoint });
+        const a = list[i]!.checkpoint;
+        const b = list[j]!.checkpoint;
+        const pair = [a.body.head, b.body.head].sort().join("|");
+        if (a.body.size === b.body.size && a.body.head !== b.body.head && !conflicting.has(pair)) {
+          conflicting.add(pair);
+          addProof({ a, b });
+        }
       }
     }
 
     // 3. Reference = the largest checkpoint with a witness quorum. I3/I4: a larger
     //    checkpoint that lacks a quorum means the reference may be stale, so fail closed.
-    const sorted = [...list].sort((x, y) => y.checkpoint.body.size - x.checkpoint.body.size);
+    //    Quorum is counted per exact statement, so stale cosignatures cannot lend weight to a
+    //    newer statement; freshness below is then judged on the statement that has the quorum.
+    const sorted = [...list].sort(
+      (x, y) => y.checkpoint.body.size - x.checkpoint.body.size || y.checkpoint.body.issuedAt - x.checkpoint.body.issuedAt,
+    );
     const reference = sorted.find((v) => v.witnesses.size >= policy.witnessThreshold);
     if (!reference) {
       fail("unverifiable", `fewer than ${policy.witnessThreshold} trusted witnesses agree on any checkpoint`);

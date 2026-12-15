@@ -1,4 +1,5 @@
-import { generateKeyPair, isHex, signObject, verifyObject, type KeyPair } from "./crypto.ts";
+import { randomBytes, type KeyObject } from "node:crypto";
+import { generateKeyPair, isHex, signObject, verifyObject } from "./crypto.ts";
 import { headFrom, headsFrom, verifyCheckpoint, type Checkpoint, type CheckpointBody } from "./evidence.ts";
 
 export interface Cosignature {
@@ -81,11 +82,175 @@ interface LogState {
   chain: string[];
 }
 
-/** Serialisable witness state. A witness must persist this; see AT-08. */
+// ---------------------------------------------------------------------------
+// Key management: kept separate from witness state.
+// ---------------------------------------------------------------------------
+
+/**
+ * Signing capability for a witness. The witness never sees or stores private key
+ * material, only this interface. In a deployment this is backed by an HSM, KMS or
+ * OS keystore; the private key need not be exportable at all.
+ */
+export interface WitnessSigner {
+  readonly publicKeyHex: string;
+  sign(body: unknown): string;
+}
+
+/** In-process Ed25519 signer. The private key lives in a true private field and has no getter. */
+export class LocalKeySigner implements WitnessSigner {
+  readonly publicKeyHex: string;
+  readonly #privateKey: KeyObject;
+
+  private constructor(privateKey: KeyObject, publicKeyHex: string) {
+    this.#privateKey = privateKey;
+    this.publicKeyHex = publicKeyHex;
+  }
+
+  /** Fresh random key pair. The normal way to create a witness key. */
+  static generate(): LocalKeySigner {
+    const k = generateKeyPair();
+    return new LocalKeySigner(k.privateKey, k.publicKeyHex);
+  }
+
+  /** Wrap an existing private key (for example one loaded from a key store). */
+  static fromPrivateKey(privateKey: KeyObject): LocalKeySigner {
+    const k = generateKeyPair(undefined, privateKey);
+    return new LocalKeySigner(k.privateKey, k.publicKeyHex);
+  }
+
+  /** Deterministic key from a seed. TEST AND TEST-VECTOR USE ONLY: anyone with the seed has the key. */
+  static fromSeed(seed: string): LocalKeySigner {
+    const k = generateKeyPair(seed);
+    return new LocalKeySigner(k.privateKey, k.publicKeyHex);
+  }
+
+  sign(body: unknown): string {
+    return signObject(body, this.#privateKey);
+  }
+}
+
+/**
+ * External durable monotonic counter (a TPM NV counter, a database sequence the
+ * witness cannot rewind, an append-only log...). Used to detect restoring an older
+ * copy of witness state. The witness cannot provide this guarantee by itself.
+ */
+export interface MonotonicCounter {
+  read(): number;
+  advance(value: number): void;
+}
+
+/** In-memory counter that SIMULATES external durable storage in tests. It is not durable. */
+export class InMemoryMonotonicCounter implements MonotonicCounter {
+  #value = 0;
+  read(): number {
+    return this.#value;
+  }
+  advance(value: number): void {
+    if (!Number.isSafeInteger(value) || value < this.#value) throw new Error("monotonic counter cannot go backwards");
+    this.#value = value;
+  }
+}
+
+/** Proof that a signer holds the private key for the public key it claims. */
+function provesPossession(signer: WitnessSigner): boolean {
+  if (!signer || !isHex(signer.publicKeyHex, 32) || typeof signer.sign !== "function") return false;
+  const challenge = { purpose: "witness-key-possession", nonce: randomBytes(16).toString("hex") };
+  try {
+    return verifyObject(challenge, signer.sign(challenge), signer.publicKeyHex);
+  } catch {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Witness state: non-secret, signed by the witness, validated on restore.
+// ---------------------------------------------------------------------------
+
+export const WITNESS_STATE_FORMAT = "agent-reputation-witness-state";
+export const WITNESS_STATE_VERSION = 1;
+
+/** Serialisable, non-secret witness state. Contains no private key material. */
 export interface WitnessState {
+  format: typeof WITNESS_STATE_FORMAT;
+  version: typeof WITNESS_STATE_VERSION;
+  witnessId: string;
+  /** Increases on every state change. Compared with an external MonotonicCounter on restore. */
+  stateSeq: number;
   logs: { key: string; latest: CosignedCheckpoint; chain: string[] }[];
   seen: Checkpoint[];
   evidence: EquivocationProof[];
+  /** Witness signature over the canonical state without this field. Detects corruption and tampering. */
+  signature: string;
+}
+
+export class WitnessStateError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WitnessStateError";
+  }
+}
+
+type UnsignedState = Omit<WitnessState, "signature">;
+
+/** Sign a state body with the witness key. Exported so tests can show that content checks are not bypassed by a valid signature. */
+export function signWitnessState(body: UnsignedState, signer: WitnessSigner): WitnessState {
+  return { ...body, signature: signer.sign(body) };
+}
+
+const isPlain = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype;
+
+/** Full validation of persisted witness state. Returns problems found; empty means valid. */
+export function validateWitnessState(state: unknown, expectedWitnessId: string): string[] {
+  if (!isPlain(state)) return ["state is not an object"];
+  const st = state as unknown as WitnessState;
+  if (st.format !== WITNESS_STATE_FORMAT || st.version !== WITNESS_STATE_VERSION) {
+    return [`incompatible state format: ${String(st.format)} v${String(st.version)}`];
+  }
+  if (!isHex(st.witnessId, 32)) return ["witnessId is malformed"];
+  if (st.witnessId !== expectedWitnessId) return ["signing key does not match the witness identity in the state"];
+  if (!Number.isSafeInteger(st.stateSeq) || st.stateSeq < 0) return ["stateSeq is malformed"];
+  const { signature, ...body } = st;
+  let signed = false;
+  try {
+    signed = verifyObject(body, signature, st.witnessId);
+  } catch {
+    signed = false; // canonicalize refuses values outside the signed subset
+  }
+  if (!signed) return ["state signature is invalid: state is corrupted or was modified"];
+
+  const errors: string[] = [];
+  if (!Array.isArray(st.logs) || !Array.isArray(st.seen) || !Array.isArray(st.evidence)) return ["state collections are malformed"];
+  const keys = new Set<string>();
+  for (const l of st.logs) {
+    const cp = l?.latest?.checkpoint;
+    if (!cp || !verifyCheckpoint(cp)) {
+      errors.push("log entry has an invalid checkpoint");
+      continue;
+    }
+    if (l.key !== keyOf(cp.body.issuer, cp.body.subject) || keys.has(l.key)) errors.push("log entry key is wrong or duplicated");
+    keys.add(l.key);
+    if (!Array.isArray(l.latest.cosignatures) || !l.latest.cosignatures.some((c) => c?.witness === st.witnessId && verifyCosignature(cp.body, c))) {
+      errors.push("log entry lacks this witness's valid cosignature");
+    }
+    if (!Array.isArray(l.chain) || l.chain.length !== cp.body.size || !l.chain.every((h) => isHex(h, 32)) || headsFrom(l.chain)[cp.body.size] !== cp.body.head) {
+      errors.push("log entry chain does not reproduce its checkpoint head");
+    }
+  }
+  if (!st.seen.every((cp) => verifyCheckpoint(cp))) errors.push("seen contains an invalid checkpoint");
+  if (!st.evidence.every((e) => verifyEquivocationProof(e))) errors.push("evidence contains an invalid equivocation proof");
+  return errors;
+}
+
+export interface WitnessOptions {
+  /** Signing key. Defaults to a freshly generated key. */
+  signer?: WitnessSigner;
+  /** TEST ONLY: deterministic key from a seed. Ignored if `signer` is given. */
+  seed?: string;
+  clock?: () => number;
+  maxClockSkewMs?: number;
+  /** External monotonic counter. Advanced on export, checked on restore. */
+  rollbackGuard?: MonotonicCounter;
 }
 
 /**
@@ -102,37 +267,71 @@ export interface WitnessState {
  */
 export class Witness {
   readonly name: string;
-  readonly keys: KeyPair;
+  readonly #signer: WitnessSigner;
   private readonly clock: () => number;
   private readonly maxClockSkewMs: number;
+  private readonly rollbackGuard: MonotonicCounter | undefined;
   private readonly logs = new Map<string, LogState>();
   private readonly seen: Checkpoint[] = [];
   private readonly evidenceByKey = new Map<string, EquivocationProof>();
+  private stateSeq = 0;
   readonly lookupLog: LookupEvent[] = [];
 
-  constructor(name: string, opts: { seed?: string; clock?: () => number; maxClockSkewMs?: number; state?: WitnessState } = {}) {
+  constructor(name: string, opts: WitnessOptions = {}) {
+    const signer = opts.signer ?? (opts.seed !== undefined ? LocalKeySigner.fromSeed(opts.seed) : LocalKeySigner.generate());
+    if (!provesPossession(signer)) throw new WitnessStateError("signer cannot prove possession of the key for its public key");
     this.name = name;
-    this.keys = generateKeyPair(opts.seed ?? undefined);
+    this.#signer = signer;
     this.clock = opts.clock ?? Date.now;
     this.maxClockSkewMs = opts.maxClockSkewMs ?? 5 * 60 * 1000;
-    if (opts.state) {
-      for (const l of opts.state.logs) this.logs.set(l.key, { latest: l.latest, chain: [...l.chain] });
-      this.seen.push(...opts.state.seen);
-      for (const e of opts.state.evidence) this.evidenceByKey.set(proofKey(e), e);
-    }
+    this.rollbackGuard = opts.rollbackGuard;
   }
 
   get id(): string {
-    return this.keys.publicKeyHex;
+    return this.#signer.publicKeyHex;
   }
 
-  /** Everything needed to restart without forgetting. Losing this re-opens AT-08. */
+  /**
+   * Restore a witness from persisted, non-secret state plus its signing key, which is
+   * supplied separately (key management is not part of state). Fails closed on:
+   * a signer that cannot prove possession of its key, a key that does not match the
+   * state's witness identity, incompatible format, a bad state signature, invalid
+   * content, or (with a rollback guard) a state older than the last one exported.
+   */
+  static restore(name: string, state: unknown, signer: WitnessSigner, opts: Omit<WitnessOptions, "signer" | "seed"> = {}): Witness {
+    if (!provesPossession(signer)) throw new WitnessStateError("signer cannot prove possession of the key for its public key");
+    const errors = validateWitnessState(state, signer.publicKeyHex);
+    if (errors.length > 0) throw new WitnessStateError(`invalid witness state: ${errors.join("; ")}`);
+    const st = structuredClone(state) as WitnessState;
+    if (opts.rollbackGuard && st.stateSeq < opts.rollbackGuard.read()) {
+      throw new WitnessStateError(`rollback: state ${st.stateSeq} is older than the last exported state ${opts.rollbackGuard.read()}`);
+    }
+    const w = new Witness(name, { ...opts, signer });
+    for (const l of st.logs) w.logs.set(l.key, { latest: l.latest, chain: [...l.chain] });
+    w.seen.push(...st.seen);
+    for (const e of st.evidence) w.evidenceByKey.set(proofKey(e), e);
+    w.stateSeq = st.stateSeq;
+    return w;
+  }
+
+  /**
+   * Non-secret state, signed by the witness. Contains no private key material: keys are
+   * managed through WitnessSigner. If a rollback guard is configured, exporting is the
+   * persistence point and advances it. Losing this state re-opens AT-08.
+   */
   exportState(): WitnessState {
-    return structuredClone({
+    const body: UnsignedState = structuredClone({
+      format: WITNESS_STATE_FORMAT,
+      version: WITNESS_STATE_VERSION,
+      witnessId: this.id,
+      stateSeq: this.stateSeq,
       logs: [...this.logs.entries()].map(([key, s]) => ({ key, latest: s.latest, chain: s.chain })),
       seen: this.seen,
       evidence: this.evidence(),
-    });
+    }) as UnsignedState;
+    const state = signWitnessState(body, this.#signer);
+    this.rollbackGuard?.advance(this.stateSeq);
+    return state;
   }
 
   evidence(): EquivocationProof[] {
@@ -144,7 +343,11 @@ export class Witness {
   }
 
   private record(proof: EquivocationProof): EquivocationProof {
-    this.evidenceByKey.set(proofKey(proof), proof);
+    const k = proofKey(proof);
+    if (!this.evidenceByKey.has(k)) {
+      this.evidenceByKey.set(k, proof);
+      this.stateSeq++;
+    }
     return proof;
   }
 
@@ -177,6 +380,7 @@ export class Witness {
       throw new WitnessRejection("malformed consistency proof");
     }
     this.seen.push(cp);
+    this.stateSeq++;
     const k = keyOf(cp.body.issuer, cp.body.subject);
     const state = this.logs.get(k);
 
@@ -205,8 +409,9 @@ export class Witness {
   }
 
   private accept(k: string, cp: Checkpoint, chain: string[]): Cosignature {
-    const cosig: Cosignature = { witness: this.id, signature: signObject(cp.body, this.keys.privateKey) };
+    const cosig: Cosignature = { witness: this.id, signature: this.#signer.sign(cp.body) };
     this.logs.set(k, { latest: { checkpoint: cp, cosignatures: [cosig] }, chain });
+    this.stateSeq++;
     return cosig;
   }
 

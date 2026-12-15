@@ -1,4 +1,4 @@
-# Protocol design (v0.2)
+# Protocol design (v0.2.1)
 
 This baseline applies established transparency-log techniques to reputation evidence so that attacks can be measured against a common reference. None of the mechanisms here are new. The append-only log, signed tree heads, consistency checking and witness cosigning come from Certificate Transparency (RFC 6962 / RFC 9162) and its gossip and witnessing literature. Per-user histories in a privacy-aware directory come from CONIKS (Melara et al., USENIX Security 2015).
 
@@ -37,8 +37,8 @@ Choosing the hash chain was the smallest correct change. It keeps the record and
 0. Validate the policy. Invalid threshold, duplicate or malformed witness ids, empty issuer list or bad time bounds → `unverifiable`, with no witness queried.
 1. Query every trusted witness. Ignore answers with a bad issuer signature, wrong subject, or no valid cosignature from that witness. No valid answers → `unverifiable` (I1).
 2. Same-size checkpoints with different heads → equivocation proof → `unverifiable`.
-3. Reference = the largest checkpoint cosigned by ≥ threshold distinct trusted witnesses. None → `unverifiable`. A trusted witness holding a larger checkpoint without quorum → `unverifiable` (the reference may be stale).
-4. Freshness: reference `issuedAt` within `maxCheckpointAgeMs` and not more than `maxClockSkewMs` in the future. This applies to genesis too.
+3. Quorum is counted **per exact signed statement**. Answers are grouped by `statementDigest` = SHA-256 of the canonical checkpoint body, which covers every signed field (issuer, subject, size, head, issuedAt). A witness counts only through its own cosignature, verified against that exact body, and at most once. Cosignatures from other witnesses bundled into an answer are not counted. Reference = the largest statement with ≥ threshold distinct trusted witnesses (ties: newest). None → `unverifiable`. A trusted witness holding a larger checkpoint without quorum → `unverifiable` (the reference may be stale).
+4. Freshness: the **quorum statement's own** `issuedAt` must be within `maxCheckpointAgeMs` and not more than `maxClockSkewMs` in the future. This applies to genesis too. A fresh statement held by a minority cannot lend its timestamp to a stale quorum (VULN-G).
 5. Holder-supplied checkpoints are compared with the reference and never used as it.
 6. Records: valid, same subject, no duplicates, exactly `1..n`, chain reproduces the reference head. Then every smaller witnessed checkpoint must match the chain's intermediate head (I3). Mismatch → portable proof → `unverifiable`. If records are missing, the result is `incomplete` and consistency is not claimed.
 
@@ -54,7 +54,17 @@ Choosing the hash chain was the smallest correct change. It keeps the record and
 - First contact: requires the full chain from genesis. Later: requires a proven extension.
 - Same or smaller size: compares with its own chain at that size. A mismatch raises `EquivocationError` and keeps the proof. A consistent smaller size is rejected as rollback. A same-size heartbeat with an older `issuedAt` is rejected as replay.
 - `gossip(a, b)`: each witness checks every checkpoint the other has received against its own chain, which finds same-size and different-size conflicts. Proofs are kept by both.
-- `exportState()` / `new Witness(…, { state })`: persistence. Witness state must survive restarts (AT-08).
+- Persistence is split into two parts (v0.2.1, next section).
+
+## Witness keys and state (v0.2.1)
+
+Signing keys and witness state are managed separately.
+
+- **Keys.** A witness signs only through a `WitnessSigner` (`publicKeyHex`, `sign(body)`). It never holds or exports private key bytes. `LocalKeySigner` keeps an Ed25519 key in a JavaScript private field with no getter. In a deployment the signer would be an HSM, KMS or OS keystore, and the key need not be exportable. `LocalKeySigner.fromSeed` exists for deterministic tests and vectors only. Backing up and recovering keys is the key store's job and is **not** provided here.
+- **Proof of possession.** On construction and restore, the signer must sign a random challenge that verifies under the public key it claims. A signer that names the right public key but holds a different private key is rejected.
+- **State.** `exportState()` returns non-secret state `{format, version, witnessId, stateSeq, logs, seen, evidence}` plus the witness's signature over it. It contains no private key material (AT-08c).
+- **Restore.** `Witness.restore(name, state, signer, opts)` fails closed unless: the format and version are supported; `witnessId` equals the signer's public key; the state signature verifies (corruption or tampering); every log entry has a valid issuer checkpoint, this witness's valid cosignature, and a chain that reproduces its head; every `seen` checkpoint is valid; every evidence proof verifies. Content checks run even when the signature is valid.
+- **Rollback policy.** `stateSeq` increases with every change. A witness cannot tell an old genuine copy of its own state from the latest one by itself. If an external durable `MonotonicCounter` is configured, each export advances it, and a restore with a `stateSeq` below the counter is refused (AT-08e). Without one, restoring an older genuine state succeeds, and detection relies on cross-witness consistency (AT-08). `InMemoryMonotonicCounter` only simulates durable storage.
 
 ## Encoding
 
@@ -80,3 +90,12 @@ v0.1.0 is tagged in git, and its verifier and witness are frozen in `src/baselin
 | VULN-F | Witness cosigned any first checkpoint with no history | Full chain from genesis required |
 
 VULN-A and VULN-B were reported by independent review. VULN-C to VULN-F were found while fixing them.
+
+## v0.2.1 changes
+
+v0.2.0 is tagged in git, and its verifier is frozen in `src/baseline-v0.2.0/` for `tests/v0.2.1-security.test.ts`.
+
+| ID | v0.2.0 behaviour | v0.2.1 |
+|---|---|---|
+| VULN-G (reported) | Quorum laundering: answers grouped by `size:head`, so cosignatures on a stale statement counted towards a newer statement with the same size and head, and freshness was taken from the newest body | Quorum counted per exact signed statement (full body digest); only a witness's own cosignature over that body counts, once; freshness judged on the quorum statement |
+| Key/state coupling (reported, P1) | Restart tests restored a witness by re-deriving its key from a seed; no state integrity or identity check | `WitnessSigner` separate from state; signed, versioned, validated state; key-identity match and proof of possession; optional external rollback counter |
