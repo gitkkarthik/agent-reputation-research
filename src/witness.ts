@@ -392,6 +392,62 @@ export class InMemoryWitnessStateStore implements WitnessStateStore {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Rollback-resistant commitment anchor (fix for review finding F-11).
+// ---------------------------------------------------------------------------
+
+/** The protected value: the sequence number AND the exact commitment of the one current state. */
+export interface AnchorValue {
+  stateSeq: number;
+  commitment: string;
+}
+
+const sameAnchor = (a: AnchorValue | null | undefined, b: AnchorValue | null | undefined): boolean =>
+  a === undefined || a === null ? b === undefined || b === null : b !== undefined && b !== null && a.stateSeq === b.stateSeq && a.commitment === b.commitment;
+
+/**
+ * External, rollback-resistant anchor holding one AnchorValue per witness identity. It is the
+ * authority on which state is current; the WitnessStateStore only holds the state's content.
+ *
+ * Contract an implementation must meet (none of it is provided by this repository):
+ * - `compareAndSwap` is atomic and linearizable: it changes the value from exactly `expected`
+ *   (both stateSeq and commitment; null = no value yet) to `next`, or changes nothing.
+ * - It never lowers or re-uses a sequence number (`next.stateSeq` > current) and never resets.
+ * - It is durable and cannot be rolled back by anyone who can write, restore or replace the state
+ *   store, the witness host or its backups: a different trust domain (for example a TPM NV index
+ *   under an owner policy, an HSM counter object, or a register in a separately administered,
+ *   consensus-backed service).
+ * - `read` is linearizable, and every instance of one witness identity uses the same anchor.
+ * Under these conditions a store whose content differs from the anchor is refused, so rewinding
+ * the store cannot make an older state current. If the anchor itself is compromised (rewound,
+ * reset or rewritten together with the store), this protection is gone: see docs/limitations.md.
+ */
+export interface WitnessStateAnchor {
+  read(witnessId: string): AnchorValue | undefined;
+  compareAndSwap(witnessId: string, expected: AnchorValue | null, next: AnchorValue): boolean;
+}
+
+/**
+ * TEST DOUBLE. Implements the anchor contract inside one process so the protocol can be tested.
+ * It is memory, not durable, and anyone in the process can replace it: it establishes NO real
+ * rollback resistance and must not be cited as evidence of production security.
+ */
+export class InMemoryWitnessStateAnchor implements WitnessStateAnchor {
+  readonly #values = new Map<string, AnchorValue>();
+  read(witnessId: string): AnchorValue | undefined {
+    const v = this.#values.get(witnessId);
+    return v === undefined ? undefined : { stateSeq: v.stateSeq, commitment: v.commitment };
+  }
+  compareAndSwap(witnessId: string, expected: AnchorValue | null, next: AnchorValue): boolean {
+    if (!Number.isSafeInteger(next?.stateSeq) || next.stateSeq < 0 || !isHex(next?.commitment, 32)) return false;
+    const cur = this.#values.get(witnessId);
+    if (!sameAnchor(cur, expected)) return false; // strict: sequence AND commitment must match
+    if (cur !== undefined && !(next.stateSeq > cur.stateSeq)) return false; // never lower or re-use a sequence
+    this.#values.set(witnessId, { stateSeq: next.stateSeq, commitment: next.commitment });
+    return true;
+  }
+}
+
 /**
  * This witness instance tried to commit a successor to a state that is no longer the
  * current committed state: another instance with the same identity committed first (a
@@ -413,14 +469,52 @@ export interface WitnessOptions {
   seed?: string;
   clock?: () => number;
   maxClockSkewMs?: number;
-  /** External monotonic counter. Advanced on export, checked on restore. */
+  /**
+   * External monotonic counter for the mode WITHOUT a state store: advanced on export, checked on
+   * restore. Refused together with `stateStore`: a number cannot protect a store whose content it
+   * does not bind (review finding F-11). Use `stateAnchor` there.
+   */
   rollbackGuard?: MonotonicCounter;
+  /**
+   * Rollback-resistant commitment anchor (needs `stateStore`). With it, every commit advances the
+   * anchor to the exact next (stateSeq, commitment) BEFORE writing the store, reads both back, and
+   * releases nothing unless they agree; load refuses any store content that differs from the anchor.
+   */
+  stateAnchor?: WitnessStateAnchor;
   /**
    * Shared durable state store (v0.2.2). When set, every state change is committed with a
    * compare-and-swap BEFORE its result (a cosignature) is released, and restore requires
    * the exact current committed state.
    */
   stateStore?: WitnessStateStore;
+}
+
+function checkPersistenceOptions(opts: WitnessOptions): void {
+  if (opts.stateStore && opts.rollbackGuard) {
+    throw new WitnessStateError("a numeric rollbackGuard cannot protect a state store (review finding F-11): use stateAnchor");
+  }
+  if (opts.stateAnchor && !opts.stateStore) throw new WitnessStateError("stateAnchor needs a stateStore");
+}
+
+/** Load-time rule with an anchor: the store must hold exactly the anchored state, nothing older, newer or different. */
+function checkStoreAgainstAnchor(anchor: WitnessStateAnchor, id: string, head: CommittedWitnessState): void {
+  let anchored: AnchorValue | undefined;
+  try {
+    anchored = anchor.read(id);
+  } catch (e) {
+    throw new WitnessStateError(`the anchor cannot be read: ${(e as Error)?.message ?? String(e)}`);
+  }
+  if (anchored === undefined) {
+    throw new WitnessStateError("the anchor holds no state for this witness: refusing to trust the store alone (migrate with Witness.anchorExisting)");
+  }
+  if (!sameAnchor(anchored, { stateSeq: head.stateSeq, commitment: head.commitment })) {
+    if (head.stateSeq < anchored.stateSeq) {
+      throw new WitnessStateConflictError(
+        `rollback: the store holds state ${head.stateSeq} but the anchor names state ${anchored.stateSeq}: the store was rolled back, or a crash happened after the anchor advanced and before the store write (see Witness.recover)`,
+      );
+    }
+    throw new WitnessStateConflictError(`the store does not match the anchor (store ${head.stateSeq}, anchor ${anchored.stateSeq}): refused`);
+  }
 }
 
 /**
@@ -453,6 +547,9 @@ export class Witness {
   #committedSeq = -1;
   /** Set once a commit fails: this instance may diverge from the committed state. */
   #fenced: string | undefined;
+  #anchor: WitnessStateAnchor | undefined;
+  /** The state of a commit that has not been verified yet (anchor mode); see completePendingCommit. */
+  #pending: CommittedWitnessState | undefined;
 
   constructor(name: string, opts: WitnessOptions = {}) {
     const signer = opts.signer ?? (opts.seed !== undefined ? LocalKeySigner.fromSeed(opts.seed) : LocalKeySigner.generate());
@@ -462,13 +559,18 @@ export class Witness {
     this.clock = opts.clock ?? Date.now;
     this.maxClockSkewMs = opts.maxClockSkewMs ?? 5 * 60 * 1000;
     this.rollbackGuard = opts.rollbackGuard;
+    checkPersistenceOptions(opts);
     if (opts.stateStore) {
       // A new witness with a store commits its empty state first. If this identity already
       // has committed state, starting empty would be a restart without state (AT-08): refuse.
       if (opts.stateStore.read(this.id) !== undefined) {
         throw new WitnessStateConflictError("this witness identity already has committed state: use Witness.restore or Witness.load");
       }
+      if (opts.stateAnchor && opts.stateAnchor.read(this.id) !== undefined) {
+        throw new WitnessStateConflictError("this witness identity already has an anchored state: the store was lost or rolled back; use Witness.recover");
+      }
       this.#store = opts.stateStore;
+      this.#anchor = opts.stateAnchor;
       this.#commit();
     }
   }
@@ -506,20 +608,71 @@ export class Witness {
         );
       }
       committed = commitment;
-      // Bring the counter up to the state being restored before it can answer anything, so a
-      // counter that lagged (an advance failed after a store write) cannot leave a rollback window.
-      opts.rollbackGuard?.advance(st.stateSeq);
+      if (opts.stateAnchor) checkStoreAgainstAnchor(opts.stateAnchor, signer.publicKeyHex, head);
     }
-    const { stateStore: _store, ...rest } = opts;
+    checkPersistenceOptions(opts);
+    const { stateStore: _store, stateAnchor: _anchor, ...rest } = opts;
     const w = new Witness(name, { ...rest, signer });
     for (const l of st.logs) w.logs.set(l.key, { latest: l.latest, chain: [...l.chain] });
     w.seen.push(...st.seen);
     for (const e of st.evidence) w.evidenceByKey.set(proofKey(e), e);
     w.stateSeq = st.stateSeq;
     w.#store = opts.stateStore;
+    w.#anchor = opts.stateStore ? opts.stateAnchor : undefined;
     w.#committed = committed;
     w.#committedSeq = committed === null ? -1 : st.stateSeq;
     return w;
+  }
+
+  /**
+   * Recovery after a crash (process lost) between advancing the anchor and writing the store: the
+   * anchor names a state the store does not hold. `state` must be EXACTLY the anchored state (same
+   * stateSeq and commitment), valid and signed by this witness: for example a copy the operator's
+   * write-ahead procedure kept. It is written to the store, then loaded with every check. If that
+   * state is not available, the identity cannot continue safely: this cannot be told apart from a
+   * store rollback past a state whose cosignatures may have been read, so the anchor is never
+   * lowered or reset. Retire the key and start a new witness identity instead.
+   */
+  static recover(
+    name: string,
+    store: WitnessStateStore,
+    anchor: WitnessStateAnchor,
+    signer: WitnessSigner,
+    state: unknown,
+    opts: Omit<WitnessOptions, "signer" | "seed" | "stateStore" | "stateAnchor"> = {},
+  ): Witness {
+    if (!provesPossession(signer)) throw new WitnessStateError("signer cannot prove possession of the key for its public key");
+    const errors = validateWitnessState(state, signer.publicKeyHex);
+    if (errors.length > 0) throw new WitnessStateError(`invalid witness state: ${errors.join("; ")}`);
+    const st = structuredClone(state) as WitnessState;
+    const record: CommittedWitnessState = { stateSeq: st.stateSeq, commitment: witnessStateCommitment(st), state: st };
+    const anchored = anchor.read(signer.publicKeyHex);
+    if (!sameAnchor(anchored, { stateSeq: record.stateSeq, commitment: record.commitment })) {
+      throw new WitnessStateConflictError("recovery refused: the state is not the anchored state");
+    }
+    const head = store.read(signer.publicKeyHex);
+    if (head !== undefined && !(head.stateSeq < record.stateSeq)) {
+      throw new WitnessStateConflictError("recovery refused: the store is not behind the anchor");
+    }
+    if (!store.compareAndSwap(signer.publicKeyHex, head?.commitment ?? null, record)) {
+      throw new WitnessStateConflictError("recovery refused: the store changed during recovery");
+    }
+    return Witness.load(name, store, signer, { ...opts, stateAnchor: anchor });
+  }
+
+  /**
+   * Migration: put an existing store (no anchor yet, for example from master before the F-11 fix)
+   * under an anchor. The store's current record is validated in full and becomes the anchored
+   * state. Explicit on purpose: it trusts the store as it is NOW, so if the store was already rolled
+   * back, that older state is what gets anchored. Refused if the anchor already holds a value.
+   */
+  static anchorExisting(store: WitnessStateStore, anchor: WitnessStateAnchor, signer: WitnessSigner): void {
+    const head = store.read(signer.publicKeyHex);
+    if (head === undefined) throw new WitnessStateError("state store has no committed state for this witness");
+    Witness.restore("anchor-migration", head.state, signer, { stateStore: store }); // full validation
+    if (!anchor.compareAndSwap(signer.publicKeyHex, null, { stateSeq: head.stateSeq, commitment: head.commitment })) {
+      throw new WitnessStateConflictError("the anchor already holds a value for this witness");
+    }
   }
 
   /** Restore from the current committed state in a shared store (the normal recovery path with a store). */
@@ -571,9 +724,9 @@ export class Witness {
     if (store === undefined) return true;
     try {
       if ((store.read(this.id)?.commitment ?? null) !== this.#committed) return false;
-      // Store rollback: the store holds this instance's state, but a later state was committed
-      // (the counter has moved past it), so the store was rewound. Not current.
-      return this.rollbackGuard === undefined || this.#committedSeq >= this.rollbackGuard.read();
+      // With an anchor, the anchor must name exactly this instance's state too: a store that was
+      // rewound to this instance's (older) state is not current once the anchor has moved on.
+      return this.#anchor === undefined || sameAnchor(this.#anchor.read(this.id), this.#committedAnchor());
     } catch {
       return false; // the current state cannot be established: fail closed
     }
@@ -587,57 +740,119 @@ export class Witness {
     }
   }
 
+  #committedAnchor(): AnchorValue | null {
+    return this.#committed === null ? null : { stateSeq: this.#committedSeq, commitment: this.#committed };
+  }
+
+  #fail(reason: string, cause?: unknown, prefix?: string): never {
+    this.#fenced = reason;
+    const detail = cause === undefined ? "" : `: ${(cause as Error)?.message ?? String(cause)}`;
+    throw new WitnessStateConflictError(`${prefix ? `${prefix}: ` : ""}${reason}${detail}`);
+  }
+
   /**
-   * Commit the current state as the successor of the last committed one. No-op without a
-   * store. On any failure the instance is fenced, so whatever it computed in memory (for
-   * example a cosignature on a conflicting checkpoint) is never released.
+   * Commit the current state as the successor of the last committed one. No-op without a store.
+   * On any failure or uncertain outcome the instance is fenced, so whatever it computed in memory
+   * (for example a cosignature) is never released.
+   *
+   * With an anchor (F-11 fix), in this order:
+   * 1. compute the complete next state and its commitment;
+   * 2. advance the anchor from exactly (committedSeq, committed) to (next stateSeq, commitment);
+   * 3. compare-and-swap the store from the previous commitment to the next record;
+   * 4. read the store and the anchor back and check that both name exactly the next state;
+   * 5. only then return, so the caller may release the result.
+   * The anchor moves first, so no state the store ever holds is newer than the anchor: rewinding the
+   * store, even to a state that was never released, leaves it older than the anchor and is refused.
    */
   #commit(): void {
     const store = this.#store;
     if (store === undefined) return;
     this.#assertNotFenced();
-    const guard = this.rollbackGuard;
-    if (guard !== undefined) {
-      // Store rollback (limitation 10d c): with a counter outside the store's trust domain, a
-      // state older than the last committed one cannot be extended, even if the store holds it.
-      let floor: number;
-      try {
-        floor = guard.read();
-      } catch (e) {
-        this.#fenced = "the rollback counter cannot be read, so the store's freshness is unknown";
-        throw new WitnessStateConflictError(`${this.#fenced}: ${(e as Error)?.message ?? String(e)}`);
-      }
-      if (this.#committed === null ? floor > 0 : this.#committedSeq < floor) {
-        this.#fenced = `state ${this.#committedSeq} is older than the rollback counter ${floor}: the store was rolled back or another instance committed`;
-        throw new WitnessStateConflictError(`rollback refused: ${this.#fenced}`);
-      }
-    }
     const state = this.#snapshot();
     const commitment = witnessStateCommitment(state);
-    let ok: boolean;
-    try {
-      ok = store.compareAndSwap(this.id, this.#committed, { stateSeq: state.stateSeq, commitment, state });
-    } catch (e) {
-      this.#fenced = "the state store failed during a commit, so its outcome is unknown";
-      throw new WitnessStateConflictError(`${this.#fenced}: ${(e as Error)?.message ?? String(e)}`);
-    }
-    if (!ok) {
-      this.#fenced = "another instance committed a different state for this witness identity";
-      throw new WitnessStateConflictError(`fork refused: ${this.#fenced}`);
-    }
-    this.#committed = commitment;
-    this.#committedSeq = state.stateSeq;
-    if (guard !== undefined) {
-      // Advance the counter BEFORE the result is released. If this fails, the store already holds
-      // the new state, but no cosignature leaves, so a rollback to the previous state loses nothing
-      // released; the instance is fenced and must be reloaded.
+    const next: CommittedWitnessState = { stateSeq: state.stateSeq, commitment, state };
+    const anchor = this.#anchor;
+    if (anchor !== undefined) {
+      this.#pending = next; // kept for completePendingCommit if anything below fails
+      let reserved: boolean;
       try {
-        guard.advance(state.stateSeq);
+        reserved = anchor.compareAndSwap(this.id, this.#committedAnchor(), { stateSeq: next.stateSeq, commitment });
       } catch (e) {
-        this.#fenced = "the rollback counter could not be advanced after the commit";
-        throw new WitnessStateConflictError(`${this.#fenced}: ${(e as Error)?.message ?? String(e)}`);
+        this.#fail("the anchor failed during a commit, so its outcome is unknown", e);
+      }
+      if (!reserved) {
+        this.#pending = undefined;
+        this.#fail("the anchor does not hold this instance's last committed state: another instance committed, or the anchor, store or instance is out of date", undefined, "fork refused");
       }
     }
+    let ok: boolean;
+    try {
+      ok = store.compareAndSwap(this.id, this.#committed, next);
+    } catch (e) {
+      this.#fail("the state store failed during a commit, so its outcome is unknown", e);
+    }
+    if (!ok) this.#fail("another instance committed a different state for this witness identity", undefined, "fork refused");
+    if (anchor !== undefined) this.#verifyPersisted(store, anchor, next);
+    this.#committed = commitment;
+    this.#committedSeq = next.stateSeq;
+    this.#pending = undefined;
+  }
+
+  /** Step 4: the store must hold exactly `next`, and the anchor must name exactly it. */
+  #verifyPersisted(store: WitnessStateStore, anchor: WitnessStateAnchor, next: CommittedWitnessState): void {
+    let head: CommittedWitnessState | undefined;
+    let anchored: AnchorValue | undefined;
+    try {
+      head = store.read(this.id);
+      anchored = anchor.read(this.id);
+    } catch (e) {
+      this.#fail("the read-back after a commit failed, so the outcome is unknown", e);
+    }
+    const persisted =
+      head !== undefined && head.stateSeq === next.stateSeq && head.commitment === next.commitment && witnessStateCommitment(head.state) === next.commitment;
+    if (!persisted || !sameAnchor(anchored, { stateSeq: next.stateSeq, commitment: next.commitment })) {
+      this.#fail("the read-back after a commit does not match the anchor");
+    }
+  }
+
+  /**
+   * Recovery while this process is alive, after a commit failed between advancing the anchor and a
+   * verified store write (anchor error with unknown outcome, store error, lost acknowledgement,
+   * failed read-back). If the anchor names exactly the pending state, the store is brought to it
+   * (if it still holds the previous state) and verified; the instance is then un-fenced and current.
+   * The result of the failed call is NOT released: resubmitting gets it as a heartbeat. In any
+   * other situation this throws and the instance stays fenced; if the anchor still names the
+   * previous state, reload with Witness.load.
+   */
+  completePendingCommit(): void {
+    const store = this.#store;
+    const anchor = this.#anchor;
+    const p = this.#pending;
+    if (store === undefined || anchor === undefined || p === undefined || this.#fenced === undefined) {
+      throw new WitnessStateError("no pending commit to complete");
+    }
+    let anchored: AnchorValue | undefined;
+    let head: CommittedWitnessState | undefined;
+    try {
+      anchored = anchor.read(this.id);
+      head = store.read(this.id);
+    } catch (e) {
+      throw new WitnessStateConflictError(`cannot complete the pending commit: ${(e as Error)?.message ?? String(e)}`);
+    }
+    if (!sameAnchor(anchored, { stateSeq: p.stateSeq, commitment: p.commitment })) {
+      throw new WitnessStateConflictError("the anchor does not name the pending state: reload with Witness.load (or Witness.recover)");
+    }
+    if (head?.commitment !== p.commitment) {
+      if ((head?.commitment ?? null) !== this.#committed) {
+        throw new WitnessStateConflictError("the store holds neither the previous nor the pending state: use Witness.recover with the anchored state");
+      }
+      if (!store.compareAndSwap(this.id, this.#committed, p)) throw new WitnessStateConflictError("the store changed while completing the pending commit");
+    }
+    this.#fenced = undefined;
+    this.#verifyPersisted(store, anchor, p); // fences again on mismatch
+    this.#committed = p.commitment;
+    this.#committedSeq = p.stateSeq;
+    this.#pending = undefined;
   }
 
   /**

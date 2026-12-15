@@ -126,7 +126,7 @@ A witness with a store:
 | Crash before the store write | Store unchanged; no cosignature released; reload continues from the old state (AT-08f-5). |
 | Crash after the store write, before acknowledgement | No cosignature released; the instance is fenced; reload shows the new state; the issuer's resubmission is answered as a heartbeat (AT-08f-5). |
 | Corrupted or torn store record | Refused on load (AT-08f-5, AT-08f-8). The witness is unavailable until an operator repairs it. This fails closed. |
-| Storage rollback (the store restored from an old backup) | **Detected only with a rollback counter configured together with the store** (unreleased). Every commit advances the counter before release. Commits, lookups and loads below the counter are refused, and a load brings a lagging counter up. This needs the counter to be durable, outside the store's trust domain (whoever can write the store cannot rewind it) and shared by every instance. **Without a counter: not detected**, and the old state becomes current. Cross-witness consistency (AT-08) is then the only remaining defence. |
+| Storage rollback (the store restored from an old backup) | **Detected with a commitment anchor** (`stateAnchor`; see "Commitment anchor" below): the store must hold exactly the anchored `stateSeq` and commitment. **Without an anchor: not detected**, and cross-witness consistency (AT-08) is the only defence. A numeric counter beside the store is refused (F-11). |
 | Signing-key rotation | **Not supported.** A new key is a new witness identity with its own record and empty state. |
 
 ### E. Trust assumptions by infrastructure
@@ -139,6 +139,29 @@ A witness with a store:
 | Distributed consensus-backed storage (etcd, ZooKeeper, Raft or Paxos register) | Yes, tolerating minority node failure | Yes, with the same guarantee as the shared store and higher availability. This is still one register per witness, **not** consensus between witnesses (property 5) |
 
 Only the in-memory implementation exists in this repository. The interface is deliberately small enough to map onto the shared or consensus-backed rows of the table.
+
+### Commitment anchor (F-11 fix, branch `fix/rollback-anchor`)
+
+A store alone cannot tell its current state from an older copy someone wrote back. The anchor is an external register, one value `{stateSeq, commitment}` per witness identity, with strict compare-and-swap. It is the authority on which state is current; the store holds the content. Commit order:
+1. Compute the complete next state and its commitment.
+2. Compare-and-swap the anchor from exactly `(committedSeq, committed)` to the next value.
+3. Compare-and-swap the store from `committed` to the next record.
+4. Read both back and require that both name exactly the next state.
+5. Return, so the result can be released.
+
+Because the anchor moves first, no state the store ever holds is newer than the anchor. Writing an older record back always leaves the store behind the anchor, and load refuses it, even when the newer state's cosignatures were read from the store. The earlier design advanced a counter *after* the store write. A failure between the two left a readable cosignature in a state the counter did not protect (F-11, reproduced in `tests/rollback-anchor.test.ts`).
+
+| Failure | Store | Anchor | Released | Recovery |
+|---|---|---|---|---|
+| Anchor fails before advancing | previous | previous | nothing | `Witness.load` |
+| Anchor advanced, acknowledgement lost | previous | next | nothing | live instance: `completePendingCommit()`; else `Witness.recover` with the anchored state |
+| Crash after the anchor, before the store write | previous | next | nothing | as above |
+| Store compare-and-swap refused (store changed) | other | next | nothing | `Witness.recover` with the anchored state |
+| Store write done, acknowledgement lost | next | next | nothing (resubmit: heartbeat) | `Witness.load`, or `completePendingCommit()` |
+| Read-back mismatch | ? | ? | nothing | investigate; `Witness.load` refuses any mismatch |
+| Store rolled back later | older | current | — | put the anchored state back; otherwise halted |
+
+If the anchored state is lost, the identity is halted, and the anchor is never lowered. Conditions and the effect of compromising the anchor are in limitations 10h.
 
 ### Stale lookups (VULN-I, unreleased fix after v0.2.2)
 
@@ -200,7 +223,7 @@ v0.2.2 is tagged in git. Its witness and verifier are frozen in `src/baseline-v0
 | F-9 (review finding) | A witness cosigned checkpoint bodies with any extra fields, and its signatures carried no type tag, so a crafted checkpoint's cosignature was a valid signature on a forged witness state | Exact field sets: a witness cosigns only `issuer, subject, size, head, issuedAt`, and state validation requires exactly the state fields |
 | F-8 (review finding) | No domain separation for witness signatures | Every witness signature is over `{domain, body}` (see Encoding). **Breaking:** state format version 2, and v0.3 vectors |
 | F-10 (review finding) | Witness inputs and outputs were shared objects | All copies |
-| Store rollback | Not detected | Detected with a counter configured together with the store (conditions above) |
+| Store rollback | Not detected | Detected with a commitment anchor (F-11 fix; a numeric counter beside the store had a failure window and is refused) |
 
 ## v0.2.2 changes
 

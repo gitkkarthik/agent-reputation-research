@@ -127,7 +127,7 @@ describe("F-10: inputs and every other output are copies too", () => {
   });
 });
 
-describe("Store rollback (limitation 10d c) is detected when a rollback counter is shared with the store", () => {
+describe("Store rollback without an anchor (limitation 10d c); the numeric counter is no longer accepted with a store (F-11)", () => {
   function setup(guard: MonotonicCounter | undefined) {
     const sc = world();
     const store = new WritableStore();
@@ -149,68 +149,14 @@ describe("Store rollback (limitation 10d c) is detected when a rollback counter 
     assert.doesNotThrow(() => b.submit(cb, pb));
   });
 
-  test("with a counter: load refuses the rewound state", () => {
-    const guard = new InMemoryMonotonicCounter();
-    const { store, signer, opts } = setup(guard);
-    assert.throws(() => Witness.load("W2", store, signer, opts), /rollback/);
-  });
-
-  test("with a counter: an instance at the rewound state gives no answer and gets no cosignature for a fork", () => {
-    const guard = new InMemoryMonotonicCounter();
-    const { store, signer, b, honest, cb, pb, old } = setup(guard);
-    assert.equal(b.latest(honest.id, S, "v"), undefined);
-    assert.throws(() => b.evidence(), WitnessStateConflictError);
-    assert.throws(() => b.submit(cb, pb), /rollback refused/);
-    assert.deepEqual(store.read(signer.publicKeyHex), old); // nothing written
-  });
-
-  test("with a counter: a new empty instance cannot start over a deleted store record", () => {
-    const guard = new InMemoryMonotonicCounter();
-    const { store, signer, opts } = setup(guard);
-    store.records.delete(signer.publicKeyHex);
-    assert.throws(() => new Witness("W3", { signer, stateStore: store, ...opts }), /rollback refused/);
-  });
-
-  test("with a counter: honest operation and recovery still work, and the counter follows every commit", () => {
-    const guard = new InMemoryMonotonicCounter();
+  test("a store together with a numeric rollbackGuard is refused as a configuration (use stateAnchor)", () => {
     const sc = world();
-    const store = new InMemoryWitnessStateStore();
+    const store = new WritableStore();
     const signer = LocalKeySigner.generate();
-    const w = new Witness("W", { signer, clock: sc.clock, stateStore: store, rollbackGuard: guard });
-    w.submit(sc.c1, sc.p1);
-    assert.equal(guard.read(), store.read(signer.publicKeyHex)!.stateSeq);
-    w.submit(sc.ca, sc.pa);
-    assert.equal(guard.read(), store.read(signer.publicKeyHex)!.stateSeq);
-    const r = Witness.load("R", store, signer, { clock: sc.clock, rollbackGuard: guard });
-    assert.equal(r.latest(sc.honest.id, S, "v")!.checkpoint.body.size, 2);
-    assert.throws(() => r.submit(sc.cb, sc.pb), { name: "EquivocationError" });
-  });
-
-  test("if the counter cannot be advanced after the store write, no cosignature is released and the instance is fenced", () => {
-    const inner = new InMemoryMonotonicCounter();
-    let failAdvance = false;
-    const guard: MonotonicCounter = {
-      read: () => inner.read(),
-      advance: (v) => {
-        if (failAdvance) throw new Error("counter unavailable");
-        inner.advance(v);
-      },
-    };
-    const sc = world();
-    const store = new InMemoryWitnessStateStore();
-    const signer = LocalKeySigner.generate();
-    const w = new Witness("W", { signer, clock: sc.clock, stateStore: store, rollbackGuard: guard });
-    w.submit(sc.c1, sc.p1);
-    failAdvance = true;
-    assert.throws(() => w.submit(sc.ca, sc.pa), /could not be advanced/);
-    assert.equal(w.latest(sc.honest.id, S, "v"), undefined);
-    failAdvance = false;
-    // The store holds the new state; the counter lags by one commit, which is still loadable.
-    const lagging = guard.read();
-    const r = Witness.load("R", store, signer, { clock: sc.clock, rollbackGuard: guard });
-    assert.ok(guard.read() > lagging, "load brings the counter up to the loaded state");
-    assert.equal(guard.read(), store.read(signer.publicKeyHex)!.stateSeq);
-    assert.equal(r.latest(sc.honest.id, S, "v")!.checkpoint.body.size, 2);
+    const guard = new InMemoryMonotonicCounter();
+    assert.throws(() => new Witness("W", { signer, clock: sc.clock, stateStore: store, rollbackGuard: guard }), /stateAnchor/);
+    new Witness("W", { signer, clock: sc.clock, stateStore: store }).submit(sc.c1, sc.p1);
+    assert.throws(() => Witness.load("W", store, signer, { clock: sc.clock, rollbackGuard: guard }), /stateAnchor/);
   });
 });
 

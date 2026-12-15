@@ -28,7 +28,7 @@ Fixed after review preparation (findings in `INDEPENDENT_REVIEW.md`):
 
 Fixed in the review follow-up (owner: "fix everything"):
 - **F-10 (low): aliasing.** Every object that enters or leaves a witness is now a copy. That covers the `submit` inputs, the returned cosignature, `latest()`, `evidence()`, `seenCheckpoints()`, `proofAgainst()`, `EquivocationError.proof` and `gossip` results, and each gossip partner keeps its own copy of a proof. A caller can no longer change witness state, or make an identity unrecoverable, through an object it holds. `lookupLog` is still a public, mutable array; it is not persisted state.
-- **Store rollback (limitation 10d c), detected when a rollback counter is configured together with the store.** Every commit advances the counter after the compare-and-swap and before the cosignature is released. A commit, or a lookup, from an instance whose committed `stateSeq` is below the counter is refused. Loading from the store brings a lagging counter up to the loaded state. Restoring or loading a state older than the counter is refused, as before. The guarantee holds only if the counter is durable, cannot be rewound by whoever can write the store, and is shared by every instance of the identity. Without a counter, store rollback is still not detected.
+- **Store rollback (limitation 10d c), first attempt: a numeric counter beside the store.** This attempt was **flawed (F-11, below) and has been replaced**. Kept here as a record.
 - **F-8: witness signatures are domain-separated.** Every witness signature is now over `JCS({"body": B, "domain": D})`, with one domain each for cosignatures, witness state and the key-possession challenge (exact bytes in `docs/protocol-design.md`, "Encoding"). A signature made for one kind of message never verifies as another, whatever the body. Issuer signatures on records and checkpoints are unchanged. The F-9 field-set checks stay as a second layer.
 - **Breaking:**
   - The witness-state format is now **version 2**. A version-1 state (v0.2.2 or earlier) is refused, and the error names `upgradeWitnessStateV1(state, signer, { rollbackGuard })`. That function validates the state under the version-1 rules, including the F-9 field set, re-makes this witness's cosignatures in the new domain, adds 1 to `stateSeq` and signs the state as version 2. With a counter, an input older than the counter is refused. With a store, the caller upgrades the current record and writes it with compare-and-swap.
@@ -54,6 +54,28 @@ Changes to existing tests (setup only; no assertion was changed or weakened):
 - `tests/v0.2.2-state-forgery.test.ts`, itself added after v0.2.2: crafted bodies against the frozen witness use version 1, and a third-layer test was added.
 
 Disclosure: `src/baseline-v0.2.0/verifier.ts` was frozen with an import of `verifyCosignature` from the live `src/witness.ts`. It therefore now requires tagged cosignatures. Its quorum logic is unchanged, and the VULN-G before test still passes because it feeds that verifier live witnesses. The file itself was not edited.
+
+Fixed after the review follow-up (branch `fix/rollback-anchor`, not merged):
+- **F-11 (medium): the counter-beside-the-store design had a failure window.** The store was written before the counter advanced. If the advance failed, or the store write's acknowledgement was lost, the store held a state with a new cosignature while the counter still named the previous state. A storage attacker who can read and write the store could take that cosignature, rewind the store, load the old state, and get the same witness to cosign a conflicting checkpoint: two valid, conflicting cosignatures from one identity. Reproduced against the frozen `master` witness (`src/baseline-master-7f932c3/`).
+- **Fix: a rollback-resistant commitment anchor** (`WitnessStateAnchor`, option `stateAnchor`). It holds `{stateSeq, commitment}` for each witness identity, with strict compare-and-swap on both values, and it never lowers or resets them. Commit order:
+  1. compute the next state and its commitment;
+  2. advance the anchor from exactly the last committed value;
+  3. compare-and-swap the store;
+  4. read both back and check that they name exactly the new state;
+  5. only then return the result.
+
+  Any failure, or any uncertain outcome, fences the instance and releases nothing. Load refuses a store whose `stateSeq` or commitment differs from the anchor, and refuses a store when the anchor is empty.
+- **Recovery:**
+  - `completePendingCommit()` lets a live, fenced instance finish a commit whose anchor advance succeeded.
+  - `Witness.recover(name, store, anchor, signer, anchoredState)` restores the store after a process crash, but only from the exact anchored state.
+  - Without that state the identity stays halted. Retire the key; the anchor is never lowered.
+  - `Witness.anchorExisting` migrates an existing store explicitly.
+- **Breaking:** `stateStore` together with a numeric `rollbackGuard` is now refused as a configuration. `rollbackGuard` stays for the no-store mode (AT-08e).
+- **Not established:** `InMemoryWitnessStateAnchor` is a test double. It gives no real rollback resistance. Every guarantee depends on a real anchor meeting the contract in `docs/limitations.md` 10h.
+- **Tests:** `tests/rollback-anchor.test.ts` (18, including the before test against the frozen witness). In `tests/review-fixes.test.ts`, the five store-plus-counter tests from the first attempt were replaced by a configuration test, because that mode no longer exists. The mutation set is now 36: four counter mutations were removed with the mechanism, and twelve anchor mutations were added.
+- **Still open, found in the audit:**
+  - **F-12 (low):** `proofAgainst()` answers from a fenced instance's uncommitted memory, and from a stale instance's view.
+  - `exportState()` on an overtaken instance, or on one whose store was rewound, returns its older, genuinely signed state. It cannot be loaded against the anchor.
 
 Unchanged: record and checkpoint formats and issuer signatures; `evidence.ts`, `crypto.ts` and `verifier.ts`; every frozen baseline file; `package.json`. AT-05 remains unresolved by design.
 
