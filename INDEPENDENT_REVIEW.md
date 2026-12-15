@@ -112,6 +112,12 @@ Run `bench:leakage` in a throwaway clone, or run `git checkout -- experiments/re
   - all three probes.
   - The F-9 probe run against `033bbc6`'s `witness.ts` still shows the forgery being accepted.
   - States exported by the frozen v0.2.1 and v0.2.2 witnesses, and a v0.2.2 store record, restore and load under the fix (one-off script, not part of the suite).
+- Review follow-up, at local commit `38535c4` (code and docs of the follow-up). Fresh `git clone` of that commit, 2026-12-16, Node 22.22.0, npm 11.6.2, macOS arm64:
+  - All nine commands (the six above plus the three probes) exited 0. `npm test`: 182 tests, 181 passed, 0 failed, 1 todo, 39 suites. `npm ci`: 0 vulnerabilities.
+  - `test-vectors/` unchanged after `npm run vectors` (v0.3: 13 vectors). The v0.2 and v0.1 files are byte-identical to their tags.
+  - Mutation check: all 28 mutations caught.
+  - Benchmark: 2.86 / 12.49 / 107.78 ms, against 2.70 / 12.50 / 108.41 ms at `033bbc6`, so the new copying made no visible difference. Leakage fields identical. The file was restored afterwards.
+  - This file's commit adds only these lines on top of `38535c4`.
 - The Node 20.20.0 version guard refuses to run `npm test` (exit 1).
 
 The 22.18.0 result comes from CI only. It was not run locally.
