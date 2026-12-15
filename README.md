@@ -24,7 +24,7 @@ Design, invariants (I1 to I7) and the hash chain vs Merkle tree trade-off: [`doc
 
 ## Results
 
-| Test | Attack | v0.2.2 |
+| Test | Attack | `master` (v0.2.2 + unreleased VULN-I fix) |
 |---|---|---|
 | AT-01 | Hide adverse records, or a whole issuer | Detected (`incomplete`) |
 | AT-02 | Drop a sequence number / rewrite an outcome | Detected (`incomplete`) |
