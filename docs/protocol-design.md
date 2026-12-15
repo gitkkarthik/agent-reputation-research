@@ -126,7 +126,7 @@ A witness with a store:
 | Crash before the store write | Store unchanged; no cosignature released; reload continues from the old state (AT-08f-5). |
 | Crash after the store write, before acknowledgement | No cosignature released; the instance is fenced; reload shows the new state; the issuer's resubmission is answered as a heartbeat (AT-08f-5). |
 | Corrupted or torn store record | Refused on load (AT-08f-5, AT-08f-8). The witness is unavailable until an operator repairs it. This fails closed. |
-| Storage rollback (the store restored from an old backup) | **Detected only with a rollback counter configured together with the store** (unreleased). Every commit advances the counter before release. Commits, lookups and loads below the counter are refused, and a load brings a lagging counter up. This needs the counter to be durable, outside the store's trust domain (whoever can write the store cannot rewind it) and shared by every instance. **Without a counter: not detected**, and the old state becomes current. Cross-witness consistency (AT-08) is then the only remaining defence. |
+| Storage rollback (the store restored from an old backup) | **Not reliably detected.** With the unreleased counter configured with the store, every commit advances the counter after the store write, and commits, lookups and loads below it are refused. But the counter advances *after* the store write, which leaves a failure window (F-11) in which a rewind is not detected and a fork can be signed. **Without a counter: not detected**, and cross-witness consistency (AT-08) is the only remaining defence. Fix pending on branch `fix/rollback-anchor`. |
 | Signing-key rotation | **Not supported.** A new key is a new witness identity with its own record and empty state. |
 
 ### E. Trust assumptions by infrastructure
@@ -200,7 +200,7 @@ v0.2.2 is tagged in git. Its witness and verifier are frozen in `src/baseline-v0
 | F-9 (review finding) | A witness cosigned checkpoint bodies with any extra fields, and its signatures carried no type tag, so a crafted checkpoint's cosignature was a valid signature on a forged witness state | Exact field sets: a witness cosigns only `issuer, subject, size, head, issuedAt`, and state validation requires exactly the state fields |
 | F-8 (review finding) | No domain separation for witness signatures | Every witness signature is over `{domain, body}` (see Encoding). **Breaking:** state format version 2, and v0.3 vectors |
 | F-10 (review finding) | Witness inputs and outputs were shared objects | All copies |
-| Store rollback | Not detected | Detected with a counter configured together with the store (conditions above) |
+| Store rollback | Not detected | A counter configured with the store; **defective (F-11)**, so not a reliable detection. Fix pending on branch `fix/rollback-anchor` |
 
 ## v0.2.2 changes
 
