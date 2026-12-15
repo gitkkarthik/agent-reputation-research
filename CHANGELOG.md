@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-Not tagged. `package.json` stays at 0.2.2; the proposed tag for this entry is `v0.2.3`.
+Not tagged. `package.json` stays at 0.2.2. This entry changes the witness signature encoding, the witness-state format and the test vectors (see below), so the proposed next tag is **`v0.3.0`**, not `v0.2.3`. The owner decides.
 
 Fixed:
 - VULN-I stale witness lookups (reported as a possible weakness after v0.2.2; confirmed). Two instances of one witness identity loaded from the same committed state and sharing one store: after instance A committed a newer state, instance B, which had not tried to write and so was not fenced, still answered `latest()` from its older state. A checkpoint A had cosigned (for example one adding an adverse record) was then invisible through B. With B as the only trusted witness (threshold 1), a presentation that hid the new record verified as `complete` while B's older checkpoint was still inside the freshness window. The same mechanism should apply whenever stale instances alone make up the quorum, but only the threshold-1 case was reproduced. B also served incomplete `evidence()`. Reproduced against the frozen v0.2.2 witness (`src/baseline-v0.2.2/`).
@@ -26,7 +26,36 @@ Fixed after review preparation (findings in `INDEPENDENT_REVIEW.md`):
   The two field sets are disjoint, so one witness signature cannot be valid as both a cosignature and a state signature. Signatures still have no type tags; adding them would change every signature and the vectors. Before/after tests are in `tests/v0.2.2-state-forgery.test.ts`, plus two mutations. Not changed: a party who can write the store can still make an older *genuine* state current (limitation 10d c).
 - Still open: F-10 (low, availability). Lookups return the witness's internal objects, so an in-process caller that changes an answer can make the identity unrecoverable. Not fixed.
 
-Unchanged: without a `stateStore`, behaviour is exactly v0.2.1/v0.2.2, except that the F-9 field checks apply in both modes. Honest state, record, checkpoint and vector formats are unchanged, and the v0.2 vectors regenerate byte for byte. The verifier, `evidence.ts` and the frozen baselines are unchanged: the frozen v0.2.2 witness still shares `evidence.ts`, which is why the check lives in the witness. No existing test was changed. AT-05 remains unresolved by design.
+Fixed in the review follow-up (owner: "fix everything"):
+- **F-10 (low): aliasing.** Every object that enters or leaves a witness is now a copy. That covers the `submit` inputs, the returned cosignature, `latest()`, `evidence()`, `seenCheckpoints()`, `proofAgainst()`, `EquivocationError.proof` and `gossip` results, and each gossip partner keeps its own copy of a proof. A caller can no longer change witness state, or make an identity unrecoverable, through an object it holds. `lookupLog` is still a public, mutable array; it is not persisted state.
+- **Store rollback (limitation 10d c), detected when a rollback counter is configured together with the store.** Every commit advances the counter after the compare-and-swap and before the cosignature is released. A commit, or a lookup, from an instance whose committed `stateSeq` is below the counter is refused. Loading from the store brings a lagging counter up to the loaded state. Restoring or loading a state older than the counter is refused, as before. The guarantee holds only if the counter is durable, cannot be rewound by whoever can write the store, and is shared by every instance of the identity. Without a counter, store rollback is still not detected.
+- **F-8: witness signatures are domain-separated.** Every witness signature is now over `JCS({"body": B, "domain": D})`, with one domain each for cosignatures, witness state and the key-possession challenge (exact bytes in `docs/protocol-design.md`, "Encoding"). A signature made for one kind of message never verifies as another, whatever the body. Issuer signatures on records and checkpoints are unchanged. The F-9 field-set checks stay as a second layer.
+- **Breaking:**
+  - The witness-state format is now **version 2**. A version-1 state (v0.2.2 or earlier) is refused, and the error names `upgradeWitnessStateV1(state, signer, { rollbackGuard })`. That function validates the state under the version-1 rules, including the F-9 field set, re-makes this witness's cosignatures in the new domain, adds 1 to `stateSeq` and signs the state as version 2. With a counter, an input older than the counter is refused. With a store, the caller upgrades the current record and writes it with compare-and-swap.
+  - Cosignatures from v0.2.2 and earlier no longer verify with the current verifier: they are treated as invalid, so lookups that carry them fail closed.
+  - The test vectors are now **v0.3.0** (`test-vectors/vectors.json`). The v0.2 vectors are kept byte-identical in `test-vectors/v0.2/`.
+
+Added:
+- `tests/review-fixes.test.ts`;
+- `tests/legacy-encoding.ts` (test helper);
+- a frozen v0.2.2 verifier (`src/baseline-v0.2.2/verifier.ts`, byte-identical to tag v0.2.2 apart from import paths), used to replay untagged material;
+- 13 mutations (28 in total).
+
+Changes to existing tests (setup only; no assertion was changed or weakened):
+- AT-08d and AT-08f-8 used the literal `version: 2` to mean "another version". It is now `WITNESS_STATE_VERSION + 1`, because 2 is current.
+- The frozen-witness scenarios check frozen cosignatures with the frozen modules' own `verifyCosignature`, and the frozen v0.2.2 verifier:
+  - `tests/v0.2.2-security.test.ts`: the v0.2.1 suite.
+  - `tests/v0.2.2-stale-lookup.test.ts`: the v0.2.2 suite, plus a type cast for the store.
+- `tests/vulnerabilities-v0.1.test.ts`: the frozen v0.1 verifier is given the same witness answers, with each witness's own valid cosignature re-made in the old untagged encoding with the same key (`tests/legacy-encoding.ts`).
+- `tests/vectors.test.ts`:
+  - The v0.3 vectors are checked byte for byte.
+  - The v0.2 and v0.1 vectors are replayed with the frozen v0.2.2 verifier, with the same expected results as before.
+  - New tests show that the current verifier returns `unverifiable` on both old vector sets.
+- `tests/v0.2.2-state-forgery.test.ts`, itself added after v0.2.2: crafted bodies against the frozen witness use version 1, and a third-layer test was added.
+
+Disclosure: `src/baseline-v0.2.0/verifier.ts` was frozen with an import of `verifyCosignature` from the live `src/witness.ts`. It therefore now requires tagged cosignatures. Its quorum logic is unchanged, and the VULN-G before test still passes because it feeds that verifier live witnesses. The file itself was not edited.
+
+Unchanged: record and checkpoint formats and issuer signatures; `evidence.ts`, `crypto.ts` and `verifier.ts`; every frozen baseline file; `package.json`. AT-05 remains unresolved by design.
 
 ## 0.2.2 (security remediation)
 

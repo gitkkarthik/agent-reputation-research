@@ -17,6 +17,7 @@ import {
   type Cosignature,
   type CosignedCheckpoint,
   type WitnessSigner,
+  WITNESS_STATE_VERSION,
 } from "../src/index.ts";
 import { verifyPresentation as verifyV020 } from "../src/baseline-v0.2.0/verifier.ts";
 
@@ -220,7 +221,7 @@ describe("AT-08a..e witness signing-key persistence", () => {
     flipped.logs[0]!.chain[0] = flipped.logs[0]!.chain[0]!.replace(/^./, (c) => (c === "0" ? "1" : "0"));
     assert.throws(restore(flipped), /state signature is invalid/);
 
-    assert.throws(restore({ ...good, version: 2 }), /incompatible/);
+    assert.throws(restore({ ...good, version: WITNESS_STATE_VERSION + 1 }), /incompatible/);
     assert.throws(restore({ ...good, format: "something-else" }), /incompatible/);
     assert.throws(restore(null), /not an object/);
     assert.throws(restore("{\"logs\":"), /not an object/);

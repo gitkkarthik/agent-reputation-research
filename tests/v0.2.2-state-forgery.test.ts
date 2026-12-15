@@ -11,6 +11,8 @@ import {
   WITNESS_STATE_FORMAT,
   WITNESS_STATE_VERSION,
   signWitnessState,
+  witnessSigned,
+  WITNESS_COSIGNATURE_DOMAIN,
   validateWitnessState,
   witnessStateCommitment,
   type CommittedWitnessState,
@@ -70,7 +72,7 @@ function setup(impl: "fixed" | "frozen-v0.2.2", mode: { store?: WitnessStateStor
   const crafted = (stateSeq: number) =>
     mallory.signArbitraryCheckpoint({
       issuer: mallory.id, subject: "anything", size: 0, head: GENESIS_HEAD, issuedAt: now,
-      format: WITNESS_STATE_FORMAT, version: WITNESS_STATE_VERSION, witnessId: w.id, stateSeq, logs: [], seen: [], evidence: [],
+      format: WITNESS_STATE_FORMAT, version: impl === "fixed" ? WITNESS_STATE_VERSION : 1, witnessId: w.id, stateSeq, logs: [], seen: [], evidence: [],
     } as never);
   const fork = () => (x: Witness) => x.submit(shadow.checkpoint(S), shadow.extensionProof(S, 0, 3));
   return { w, W, signer, clock, payco, shadow, crafted, fork: fork() };
@@ -132,6 +134,24 @@ describe("F-9 fixed: no witness signature is valid as both a cosignature and a s
     const { evidence: _e, ...missing } = body;
     assert.throws(() => Witness.restore("W", signWitnessState(missing as never, signer), signer, { clock }), /missing or unexpected fields/);
     assert.doesNotThrow(() => Witness.restore("W", genuine, signer, { clock, rollbackGuard: guard })); // honest round trip
+  });
+
+  test("third layer (signature domains, F-8): a cosignature is never a valid state signature, whatever the body", () => {
+    const { w, signer, crafted } = setup("fixed", {});
+    const body = crafted(1_000_000_000).body as unknown as Record<string, unknown>;
+    // What a cosignature on this body would be if layer 1 were missing:
+    const cosignature = signer.sign(witnessSigned(WITNESS_COSIGNATURE_DOMAIN, body));
+    const { issuer: _i, subject: _s, size: _z, head: _h, issuedAt: _t, ...stateFields } = body;
+    for (const candidate of [{ ...body, signature: cosignature }, { ...stateFields, signature: cosignature }]) {
+      assert.notDeepEqual(validateWitnessState(candidate, w.id), []);
+    }
+    assert.match(validateWitnessState({ ...stateFields, signature: cosignature }, w.id).join(" "), /state signature is invalid/);
+    // The sharpest case: a body that IS a complete, valid state body, signed in the cosignature domain.
+    const genuine = w.exportState();
+    const { signature: _sig, ...stateBody } = genuine;
+    const crossDomain = { ...stateBody, signature: signer.sign(witnessSigned(WITNESS_COSIGNATURE_DOMAIN, stateBody)) };
+    assert.deepEqual(validateWitnessState(genuine, w.id), []);
+    assert.match(validateWitnessState(crossDomain, w.id).join(" "), /state signature is invalid/);
   });
 
   test("shared store: a raw store write of such a state is refused by Witness.load; the genuine record still loads", () => {

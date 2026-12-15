@@ -6,6 +6,12 @@ import assert from "node:assert/strict";
 import { Issuer, Witness, WitnessRejection, World, verifyEquivocationProof, verifyPresentation } from "../src/index.ts";
 import { verifyPresentation as verifyV01 } from "../src/baseline-v0.1/verifier.ts";
 import { Witness as WitnessV01 } from "../src/baseline-v0.1/witness.ts";
+import { LocalKeySigner, type TrustPolicy } from "../src/index.ts";
+import { legacyEncodedPolicy } from "./legacy-encoding.ts";
+
+/** v0.1 verifier, given the same witness answers in its own (untagged) cosignature encoding. */
+const v01 = (presentation: Parameters<typeof verifyV01>[0], policy: TrustPolicy, signers: LocalKeySigner[]) =>
+  verifyV01(presentation, legacyEncodedPolicy(policy, signers));
 
 const S = "pair:seller-X:buyer-1";
 
@@ -16,7 +22,7 @@ describe("VULN-A unseen issuer log treated as empty", () => {
     w.issuer("delivery-co").issue({ subject: S, context: "grocery", claimType: "fulfilment", outcome: "adverse" }); // never published
     const presentation = { subject: S, records: w.issuer("payco").recordsFor(S) };
 
-    const before = verifyV01(presentation, w.policy());
+    const before = v01(presentation, w.policy(), w.witnessSigners);
     assert.equal(before.status, "complete", "v0.1 accepted the hidden adverse record");
     assert.deepEqual(before.summary, { positive: 5, adverse: 0 });
 
@@ -27,7 +33,7 @@ describe("VULN-A unseen issuer log treated as empty", () => {
   test("no checkpoint anywhere was read as a clean, empty history", () => {
     const w = new World();
     const presentation = { subject: S, records: [] };
-    assert.equal(verifyV01(presentation, w.policy()).status, "complete");
+    assert.equal(v01(presentation, w.policy(), w.witnessSigners).status, "complete");
     assert.equal(verifyPresentation(presentation, w.policy()).status, "unverifiable");
   });
 });
@@ -46,7 +52,7 @@ describe("VULN-B equivocation across different checkpoint sizes", () => {
     w.publish(shadow, S, [w.witnesses[1]!, w.witnesses[2]!]);
     const presentation = { subject: S, records: shadow.recordsFor(S) };
 
-    const before = verifyV01(presentation, w.policy());
+    const before = v01(presentation, w.policy(), w.witnessSigners);
     assert.equal(before.status, "complete", "v0.1 picked the larger checkpoint without a consistency check");
     assert.equal(before.equivocationProofs.length, 0);
 
@@ -63,7 +69,7 @@ describe("VULN-C invalid witness threshold", () => {
   test("threshold 0 let unwitnessed state count as a quorum", () => {
     const w = new World();
     const presentation = { subject: S, records: [] };
-    assert.equal(verifyV01(presentation, w.policy({ witnessThreshold: 0 })).status, "complete");
+    assert.equal(v01(presentation, w.policy({ witnessThreshold: 0 }), w.witnessSigners).status, "complete");
     assert.equal(verifyPresentation(presentation, w.policy({ witnessThreshold: 0 })).status, "unverifiable");
   });
 });
@@ -82,7 +88,7 @@ describe("VULN-D future-dated checkpoint never goes stale", () => {
     const policy = w.policy({ acceptedIssuers: [d.id], trustedWitnesses: lenient });
     const presentation = { subject: S, records: d.recordsFor(S) };
 
-    assert.equal(verifyV01(presentation, policy).status, "complete");
+    assert.equal(v01(presentation, policy, [0, 1].map((i) => LocalKeySigner.fromSeed(`lenient:${i}`))).status, "complete");
     const after = verifyPresentation(presentation, policy);
     assert.equal(after.status, "unverifiable");
     assert.match(after.reasons.join(" "), /dated in the future/);
@@ -100,7 +106,7 @@ describe("VULN-E newer checkpoint held by a minority of witnesses is ignored", (
     const full = w.fullPresentation(S);
     const hidden = { ...full, records: full.records.filter((r) => r.body.outcome === "positive") };
 
-    assert.equal(verifyV01(hidden, w.policy()).status, "complete");
+    assert.equal(v01(hidden, w.policy(), w.witnessSigners).status, "complete");
     const after = verifyPresentation(hidden, w.policy());
     assert.equal(after.status, "unverifiable");
     assert.match(after.reasons.join(" "), /newer checkpoint that lacks a quorum/);

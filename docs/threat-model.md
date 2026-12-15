@@ -1,4 +1,4 @@
-# Threat model (v0.2.2, plus the unreleased VULN-I, F-1 and F-9 fixes on `master`)
+# Threat model (v0.2.2, plus the unreleased changes on `master`)
 
 ## Parties
 
@@ -35,13 +35,14 @@ v0.1 additionally assumed that "no checkpoint seen" meant "no records". That ass
 | Issuer + witness restart or rollback | Re-introduce a forked history | Cross-witness consistency, persisted state | AT-08 |
 | Misconfigured verifier | Weak or empty quorum | Policy validation, fail closed | Quorum suite, VULN-C |
 | Issuer (+ a minority of witnesses) | Launder a stale quorum into a fresh-looking statement | Quorum per exact signed statement; own cosignature only; freshness on the quorum statement | AT-09 series, VULN-G |
-| Storage attacker | Tamper with, corrupt or swap persisted witness state | Witness-signed state with an exact field set, content validation, key-identity match. A witness cosigns only exact checkpoint bodies, so its cosignature cannot double as a state signature (F-9, unreleased; v0.2.2 accepted a forged state). Not covered: writing an older *genuine* state (see the rollback rows) | AT-08b, AT-08d, F-9 |
+| Storage attacker | Tamper with, corrupt or swap persisted witness state | Witness-signed state in its own signature domain (F-8), with an exact field set, content validation and a key-identity match. A witness cosigns only exact checkpoint bodies, in the cosignature domain, so its cosignature cannot double as a state signature (F-9, unreleased; v0.2.2 accepted a forged state). Not covered: writing an older *genuine* state (see the rollback rows) | AT-08b, AT-08d, F-9 |
 | Operator / host | Restore an older genuine witness state | External monotonic counter or shared state store (optional) | AT-08e, AT-08f-4 |
 | Cloned or concurrent witness instances (same key, honest code) | Cosign conflicting checkpoints under one identity; persist two rival states | Shared compare-and-swap store on the state commitment; commit before release; fencing (optional, v0.2.2) | AT-08f-1 to -5, -7, -8; VULN-H |
 | Cloned instances with separate counters or stores | As above | **None**: the fork is signed | AT-08f-6 (limitation) |
 | Overtaken instance of a witness (same key, same store, honest code) | Answer lookups from an older state, so a checkpoint the witness already cosigned is hidden from the verifier | Each lookup checks the store's current commitment first; no answer if it differs or the store cannot be read (unreleased fix after v0.2.2; needs linearizable store reads) | AT-08g-1 to -6; VULN-I |
+| In-process caller holding witness answers | Change witness state through a returned or submitted object (F-10) | Every input and output is a copy (unreleased) | `review-fixes.test.ts` |
 | Witness key holder bypassing the store | Sign a rival state or a conflicting checkpoint | **None** (assumption 1); evidence exists but is not collected | AT-08f-2 (limitation) |
-| Storage rollback of the state store itself | Make an old state current | **None** | — |
+| Storage rollback of the state store itself | Make an old state current | With a rollback counter configured with the store (unreleased): the counter is advanced before release, and commits, lookups and loads below it are refused. Needs the counter outside the store's trust domain and shared by every instance. **None without a counter** | Store-rollback tests in `review-fixes.test.ts` |
 | Holder | Start over under a new identity | **None** | AT-05 (open) |
 | Issuer + holder | Never log the adverse event, or log only a clean history | **None**: no log design can see events never logged | AT-04b |
 | Issuer + ≥ threshold witnesses | Present a forked history | **None** beyond assumption 6 | — |

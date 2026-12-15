@@ -1,4 +1,4 @@
-// Mutation check for the v0.2.2 safeguards. Each mutation switches one safeguard off in
+// Mutation check for the v0.2.2 safeguards and the fixes made after it (VULN-I, F-1, F-8, F-9, F-10, store rollback). Each mutation switches one safeguard off in
 // src/witness.ts, runs the whole suite, and records how many tests fail. The file is
 // restored after every mutation, even on error. Usage: node scripts/mutation-v0.2.2.mjs
 import { readFileSync, writeFileSync } from "node:fs";
@@ -23,12 +23,28 @@ const mutations = [
   // v0.2.2 follow-up: stale lookups (AT-08g)
   ["overtaken instance still answers lookups", "if (!this.#isCurrent()) return undefined;", ""],
   ["store read failure treated as current", "return false; // the current state cannot be established: fail closed", "return true;"],
-  ["overtaken instance still serves evidence", "this.#assertCurrent();\n    return [...this.evidenceByKey.values()];", "return [...this.evidenceByKey.values()];"],
+  ["overtaken instance still serves evidence", "this.#assertCurrent();\n    return structuredClone([...this.evidenceByKey.values()]);", "return structuredClone([...this.evidenceByKey.values()]);"],
   ["fenced instance still serves evidence (review finding F-1)", "this.#assertNotFenced(); // a fenced instance may hold evidence that was never committed", ""],
   ["overtaken instance still gossips", "    a.#assertCurrent(); // a stale instance would compare against an outdated history\n    b.#assertCurrent();\n", ""],
   // Review finding F-9: forged witness state
   ["witness cosigns checkpoint bodies with extra fields (F-9)", "if (!hasExactFields(cp.body, CHECKPOINT_BODY_FIELDS)) throw", "if (false) throw"],
   ["state validation allows extra or missing fields (F-9)", "if (!hasExactFields(st, WITNESS_STATE_FIELDS)) return", "if (false) return"],
+  // Review follow-up: F-10, store rollback, signature domains (F-8)
+  ["latest() returns the witness's own object (F-10)", "return latest === undefined ? undefined : structuredClone(latest);", "return latest;"],
+  ["evidence() returns the witness's own objects (F-10)", "return structuredClone([...this.evidenceByKey.values()]);", "return [...this.evidenceByKey.values()];"],
+  ["commit ignores the rollback counter", "if (this.#committed === null ? floor > 0 : this.#committedSeq < floor) {", "if (false) {"],
+  ["counter not advanced on commit", "        guard.advance(state.stateSeq);\n", ""],
+  ["lookups ignore the rollback counter", "return this.rollbackGuard === undefined || this.#committedSeq >= this.rollbackGuard.read();", "return true;"],
+  ["load does not bring a lagging counter up", "opts.rollbackGuard?.advance(st.stateSeq);", ""],
+  ["state and cosignature share one signature domain", 'export const WITNESS_STATE_SIGNATURE_DOMAIN = "agent-reputation/witness-state/v2";', "export const WITNESS_STATE_SIGNATURE_DOMAIN = WITNESS_COSIGNATURE_DOMAIN;"],
+  ["submit works on the caller's objects (F-10)", "input = structuredClone({ cp, extensionProof });", "input = { cp, extensionProof };"],
+  ["submit returns the stored cosignature (F-10)", "return structuredClone(cosig!);", "return cosig!;"],
+  ["equivocation error carries the stored proof (F-10)", "throw new EquivocationError(structuredClone(this.record(conflict)));", "throw new EquivocationError(this.record(conflict));"],
+  ["proofAgainst returns internal objects (F-10)", "return verifyEquivocationProof(proof) ? structuredClone(proof) : undefined;", "return verifyEquivocationProof(proof) ? proof : undefined;"],
+  // Not listed: gossip giving both witnesses one shared proof object. Every output is a copy and the
+  // witness never changes a stored proof, so the sharing is not observable: an equivalent mutation.
+  ["upgrade ignores the rollback counter", "if (opts.rollbackGuard && seq < opts.rollbackGuard.read()) {", "if (false) {"],
+  ["cosignature not domain-separated", "signature: this.#signer.sign(witnessSigned(WITNESS_COSIGNATURE_DOMAIN, cp.body)) };", "signature: this.#signer.sign(cp.body) };"],
 ];
 
 const run = () => {

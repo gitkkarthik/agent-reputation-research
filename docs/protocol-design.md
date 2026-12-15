@@ -1,4 +1,4 @@
-# Protocol design (v0.2.2, plus the unreleased VULN-I, F-1 and F-9 fixes on `master`)
+# Protocol design (v0.2.2, plus the unreleased changes on `master`)
 
 This baseline applies established transparency-log techniques to reputation evidence so that attacks can be measured against a common reference. None of the mechanisms here are new. The append-only log, signed tree heads, consistency checking and witness cosigning come from Certificate Transparency (RFC 6962 / RFC 9162) and its gossip and witnessing literature. Per-user histories in a privacy-aware directory come from CONIKS (Melara et al., USENIX Security 2015).
 
@@ -62,8 +62,8 @@ Signing keys and witness state are managed separately.
 
 - **Keys.** A witness signs only through a `WitnessSigner` (`publicKeyHex`, `sign(body)`). It never holds or exports private key bytes. `LocalKeySigner` keeps an Ed25519 key in a JavaScript private field with no getter. In a deployment the signer would be an HSM, KMS or OS keystore, and the key need not be exportable. `LocalKeySigner.fromSeed` exists for deterministic tests and vectors only. Backing up and recovering keys is the key store's job and is **not** provided here.
 - **Proof of possession.** On construction and restore, the signer must sign a random challenge that verifies under the public key it claims. A signer that names the right public key but holds a different private key is rejected.
-- **State.** `exportState()` returns non-secret state `{format, version, witnessId, stateSeq, logs, seen, evidence}` plus the witness's signature over it. It contains no private key material (AT-08c).
-- **Restore.** `Witness.restore(name, state, signer, opts)` fails closed unless: the format and version are supported; the state has exactly the fields `format, version, witnessId, stateSeq, logs, seen, evidence, signature` (F-9); `witnessId` equals the signer's public key; the state signature verifies (corruption, or edits by anyone without the key; not an older genuine state); every log entry has a valid issuer checkpoint, this witness's valid cosignature, and a chain that reproduces its head; every `seen` checkpoint is valid; every evidence proof verifies. Content checks run even when the signature is valid.
+- **State.** `exportState()` returns non-secret state `{format, version, witnessId, stateSeq, logs, seen, evidence}` (format version 2) plus the witness's signature over it in the state domain (see Encoding). It contains no private key material (AT-08c).
+- **Restore.** `Witness.restore(name, state, signer, opts)` fails closed unless: the format and version are supported; the state has exactly the fields `format, version, witnessId, stateSeq, logs, seen, evidence, signature` (F-9); `witnessId` equals the signer's public key; the state signature verifies in the state domain (corruption, or edits by anyone without the key; not an older genuine state); every log entry has a valid issuer checkpoint, this witness's valid cosignature, and a chain that reproduces its head; every `seen` checkpoint is valid; every evidence proof verifies. Content checks run even when the signature is valid.
 - **Rollback policy.** `stateSeq` increases with every change. A witness cannot tell an old genuine copy of its own state from the latest one by itself. If an external durable `MonotonicCounter` is configured, each export advances it, and a restore with a `stateSeq` below the counter is refused (AT-08e). Without one, restoring an older genuine state succeeds, and detection relies on cross-witness consistency (AT-08). `InMemoryMonotonicCounter` only simulates durable storage. A counter does not protect against forks (next section).
 
 ## Witness state forks: commitment and atomic persistence (v0.2.2)
@@ -126,7 +126,7 @@ A witness with a store:
 | Crash before the store write | Store unchanged; no cosignature released; reload continues from the old state (AT-08f-5). |
 | Crash after the store write, before acknowledgement | No cosignature released; the instance is fenced; reload shows the new state; the issuer's resubmission is answered as a heartbeat (AT-08f-5). |
 | Corrupted or torn store record | Refused on load (AT-08f-5, AT-08f-8). The witness is unavailable until an operator repairs it. This fails closed. |
-| Storage rollback (the store restored from an old backup) | **Not detected.** The old state becomes current. Cross-witness consistency (AT-08) is the only remaining defence. |
+| Storage rollback (the store restored from an old backup) | **Detected only with a rollback counter configured together with the store** (unreleased). Every commit advances the counter before release. Commits, lookups and loads below the counter are refused, and a load brings a lagging counter up. This needs the counter to be durable, outside the store's trust domain (whoever can write the store cannot rewind it) and shared by every instance. **Without a counter: not detected**, and the old state becomes current. Cross-witness consistency (AT-08) is then the only remaining defence. |
 | Signing-key rotation | **Not supported.** A new key is a new witness identity with its own record and empty state. |
 
 ### E. Trust assumptions by infrastructure
@@ -147,6 +147,16 @@ Committing before release keeps an instance from *signing* off an old state. It 
 The fix is a read-side check that uses the same commitment. With a store, an instance serves a lookup only if `store.read(id).commitment` equals the commitment it last committed or restored. If not, or if the read fails or finds nothing, `latest()` returns `undefined` and `evidence()`, `seenCheckpoints()` and gossip throw `WitnessStateConflictError`. The check reads and nothing else: it does not fence, write, change state or log the lookup. The instance's next write still goes through compare-and-swap and is refused, so the save-before-signing and fencing rules are unchanged. Recovery is `Witness.load` (AT-08g-6). The check is only as good as the store's reads. They must be linearizable, and even then another instance can commit between the check and the answer (limitations 10f).
 
 ## Encoding
+
+Exact signed bytes. Issuer signatures are Ed25519 over `JCS(body)`, for a record body or a checkpoint body. They are unchanged since v0.2. Since the F-8 fix, every witness signature is Ed25519 over `JCS({"body": B, "domain": D})`:
+
+| Message | `domain` D | `body` B |
+|---|---|---|
+| Cosignature | `agent-reputation/witness-cosignature/v1` | the checkpoint body `{issuer, subject, size, head, issuedAt}` |
+| Witness state (format version 2) | `agent-reputation/witness-state/v2` | the state without `signature`: `{format, version, witnessId, stateSeq, logs, seen, evidence}` |
+| Key-possession challenge | `agent-reputation/witness-key-possession/v1` | `{nonce}` (16 random bytes, hex) |
+
+A version-1 state (v0.2.2 and earlier, untagged) is refused; `upgradeWitnessStateV1` converts one. Domains separate the three kinds of message whatever the body holds. The F-9 field-set checks (exact checkpoint fields before cosigning, exact state fields on restore) stay as a second, independent layer.
 
 Signatures are Ed25519 (RFC 8032) over a canonical JSON encoding. For the values this project signs (plain objects, arrays, strings, booleans, null, safe integers), the output matches **RFC 8785 JCS**: keys are sorted by UTF-16 code unit, with ECMAScript string and number serialisation. `canonicalize` rejects anything else (non-integers, NaN, Infinity, integers beyond 2^53, non-plain objects) rather than coercing it. An independent implementation can therefore use any JCS library. Deterministic CBOR (RFC 8949 §4.2) would also work and is more compact, but it would change every signature and add a dependency, so it isn't adopted here. Hex fields are lowercase and length-checked before use, because `Buffer.from(hex)` silently truncates bad input.
 
@@ -182,12 +192,15 @@ v0.2.0 is tagged in git, and its verifier is frozen in `src/baseline-v0.2.0/` fo
 
 ## Unreleased changes (after v0.2.2)
 
-v0.2.2 is tagged in git, and its witness is frozen in `src/baseline-v0.2.2/` for `tests/v0.2.2-stale-lookup.test.ts`.
+v0.2.2 is tagged in git. Its witness and verifier are frozen in `src/baseline-v0.2.2/`: the witness for the VULN-I and F-9 before-tests, the verifier to replay untagged material.
 
 | ID | v0.2.2 behaviour | `master` |
 |---|---|---|
 | VULN-I (reported as possible, confirmed) | An instance overtaken by another instance of the same identity answered lookups from its older state; a newer cosigned checkpoint could be hidden from a verifier that relied on it | Every lookup with a store first checks that the store's current commitment is this instance's; otherwise no answer. Without a store, behaviour is unchanged |
-| F-9 (review finding) | A witness cosigned checkpoint bodies with any extra fields, and its signatures carry no type tag, so a crafted checkpoint's cosignature was a valid signature on a forged witness state | **Signature separation by field set.** The witness key signs checkpoint bodies (exactly `issuer, subject, size, head, issuedAt`) and state bodies (exactly the state fields), and nothing else that a caller chooses: the possession challenge is built by the witness itself. The field sets are disjoint, so no signed body is valid as both. This is not a type tag: a new kind of witness-signed message would have to keep its field set disjoint too, or the project would have to adopt tags (a signature and vector format change) |
+| F-9 (review finding) | A witness cosigned checkpoint bodies with any extra fields, and its signatures carried no type tag, so a crafted checkpoint's cosignature was a valid signature on a forged witness state | Exact field sets: a witness cosigns only `issuer, subject, size, head, issuedAt`, and state validation requires exactly the state fields |
+| F-8 (review finding) | No domain separation for witness signatures | Every witness signature is over `{domain, body}` (see Encoding). **Breaking:** state format version 2, and v0.3 vectors |
+| F-10 (review finding) | Witness inputs and outputs were shared objects | All copies |
+| Store rollback | Not detected | Detected with a counter configured together with the store (conditions above) |
 
 ## v0.2.2 changes
 

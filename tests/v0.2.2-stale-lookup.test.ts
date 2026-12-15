@@ -18,6 +18,7 @@ import {
   InMemoryWitnessStateStore as InMemoryWitnessStateStoreV022,
   Witness as WitnessV022,
 } from "../src/baseline-v0.2.2/witness.ts";
+import { verifyPresentation as verifyPresentationV022 } from "../src/baseline-v0.2.2/verifier.ts";
 
 const S = "pair:seller-Z:buyer-1";
 
@@ -47,7 +48,7 @@ function scenario(impl: "fixed" | "frozen-v0.2.2", store?: WitnessStateStore) {
   const cb = shadow.checkpoint(S);
   const signer = w.witnessSigners[0]!;
   const W = (impl === "fixed" ? Witness : WitnessV022) as typeof Witness;
-  const st = store ?? (impl === "fixed" ? new InMemoryWitnessStateStore() : new InMemoryWitnessStateStoreV022());
+  const st = (store ?? (impl === "fixed" ? new InMemoryWitnessStateStore() : new InMemoryWitnessStateStoreV022())) as WitnessStateStore;
   new W("W", { signer, clock: w.clock, stateStore: st }).submit(c1, proof1);
   const load = (name: string) => W.load(name, st, signer, { clock: w.clock });
   const a = load("A");
@@ -65,8 +66,8 @@ describe("v0.2.2 (frozen): an overtaken instance answers lookups from stale stat
     a.submit(ca, proofA);
     assert.equal(headOf(store, signer.publicKeyHex).state.logs[0]!.latest.checkpoint.body.size, 2, "the committed state holds ca");
     assert.equal(b.latest(issuer, S, "v")!.checkpoint.body.size, 1, "B still answers the size-1 checkpoint");
-    const viaB = verifyPresentation(hidden, policy(b));
-    const viaA = verifyPresentation(hidden, policy(a));
+    const viaB = verifyPresentationV022(hidden, policy(b));
+    const viaA = verifyPresentationV022(hidden, policy(a));
     assert.equal(viaB.status, "complete", "the adverse record is hidden");
     assert.deepEqual(viaB.summary, { positive: 1, adverse: 0 });
     assert.equal(viaA.status, "incomplete");
@@ -85,7 +86,7 @@ describe("v0.2.2 (frozen): an overtaken instance answers lookups from stale stat
     const { w, a, b, ca, proofA, policy, hidden } = scenario("frozen-v0.2.2");
     a.submit(ca, proofA);
     w.advance(24 * 60 * 60 * 1000); // c1 is now older than the default 24h policy
-    const r = verifyPresentation(hidden, policy(b));
+    const r = verifyPresentationV022(hidden, policy(b));
     assert.equal(r.status, "unverifiable");
     assert.ok(r.reasons.some((x) => /older than the policy allows/.test(x)));
   });
@@ -96,10 +97,10 @@ describe("v0.2.2 (frozen): an overtaken instance answers lookups from stale stat
     const x = new WitnessV022("X", { seed: "witness:x", clock: w.clock });
     x.submit(c1, proof1);
     x.submit(ca, proofA);
-    const quorum2 = verifyPresentation(hidden, policy(b, x)); // threshold 2 of 2
+    const quorum2 = verifyPresentationV022(hidden, policy(b, x)); // threshold 2 of 2
     assert.equal(quorum2.status, "unverifiable");
     assert.ok(quorum2.reasons.some((r) => /fewer than 2 trusted witnesses agree/.test(r)), "B (c1) and X (ca) disagree");
-    const quorum1 = verifyPresentation(hidden, w.policy({ trustedWitnesses: [b, x], witnessThreshold: 1 }));
+    const quorum1 = verifyPresentationV022(hidden, w.policy({ trustedWitnesses: [b, x], witnessThreshold: 1 }));
     assert.equal(quorum1.status, "incomplete", "with threshold 1 the larger checkpoint becomes the reference");
     assert.equal(honest.recordsFor(S).length, 2);
   });

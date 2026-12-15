@@ -20,11 +20,14 @@ import {
   type TrustPolicy,
   type WitnessState,
   type WitnessStateStore,
+  WITNESS_STATE_VERSION,
 } from "../src/index.ts";
 import {
   InMemoryMonotonicCounter as InMemoryMonotonicCounterV021,
   Witness as WitnessV021,
+  verifyCosignature as verifyCosignatureV021,
 } from "../src/baseline-v0.2.1/witness.ts";
+import { verifyPresentation as verifyPresentationV022 } from "../src/baseline-v0.2.2/verifier.ts";
 
 const S = "pair:seller-Z:buyer-1";
 const issue = (i: Issuer, outcome: "positive" | "adverse") => i.issue({ subject: S, context: "grocery", claimType: "fulfilment", outcome });
@@ -72,8 +75,8 @@ describe("v0.2.1 (frozen): a cloned witness forks its state and its signatures",
     const cosA = a.submit(ca, proofA);
     const cosB = b.submit(cb, proofB);
     assert.equal(cosA.witness, cosB.witness);
-    assert.ok(verifyCosignature(ca.body, cosA));
-    assert.ok(verifyCosignature(cb.body, cosB));
+    assert.ok(verifyCosignatureV021(ca.body, cosA));
+    assert.ok(verifyCosignatureV021(cb.body, cosB));
     assert.ok(verifyEquivocationProof({ a: ca, b: cb }), "CA and CB are a provable fork, and W signed both");
   });
 
@@ -83,8 +86,8 @@ describe("v0.2.1 (frozen): a cloned witness forks its state and its signatures",
     const b = WitnessV021.restore("W-b", s0, signer, { clock: w.clock });
     a.submit(ca, proofA);
     b.submit(cb, proofB);
-    const ra = verifyPresentation({ subject: S, records: honest.recordsFor(S) }, policy(a));
-    const rb = verifyPresentation({ subject: S, records: shadow.recordsFor(S) }, policy(b));
+    const ra = verifyPresentationV022({ subject: S, records: honest.recordsFor(S) }, policy(a));
+    const rb = verifyPresentationV022({ subject: S, records: shadow.recordsFor(S) }, policy(b));
     assert.equal(ra.status, "complete");
     assert.equal(rb.status, "complete", "the clean fork passes under the same witness identity");
     assert.equal(ra.summary.adverse, 1);
@@ -416,7 +419,7 @@ describe("AT-08f witness state forks (cloned or concurrent instances)", () => {
     assert.equal(witnessStateCommitment({ ...st, signature: "00".repeat(64) }), base, "the signature is not part of the commitment");
     const variants: Partial<WitnessState>[] = [
       { format: "x" as never },
-      { version: 2 as never },
+      { version: (WITNESS_STATE_VERSION + 1) as never },
       { witnessId: "11".repeat(32) },
       { stateSeq: st.stateSeq + 1 },
       { logs: [] },

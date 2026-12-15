@@ -67,9 +67,29 @@ export function verifyEquivocationProof(p: EquivocationProof): boolean {
   return heads[b.size] === b.head && heads[a.size] !== a.head;
 }
 
+// ---------------------------------------------------------------------------
+// Signature domain separation for the witness key (findings F-8 and F-9).
+// ---------------------------------------------------------------------------
+
+/**
+ * Every message the witness key signs is wrapped as `{domain, body}` before canonicalization,
+ * so the signed bytes say what kind of message they are. A signature made for one domain never
+ * verifies for another, whatever the body contains. Issuer signatures (records, checkpoints) are
+ * unchanged and untagged: only the issuer chooses what it signs.
+ */
+export const WITNESS_COSIGNATURE_DOMAIN = "agent-reputation/witness-cosignature/v1";
+export const WITNESS_STATE_SIGNATURE_DOMAIN = "agent-reputation/witness-state/v2";
+export const WITNESS_KEY_POSSESSION_DOMAIN = "agent-reputation/witness-key-possession/v1";
+/** The exact object a witness signer signs for a message of the given domain. */
+export const witnessSigned = (domain: string, body: unknown) => ({ domain, body });
+
+/** A witness's cosignature over a checkpoint body (domain-separated since the F-8 fix). */
 export function verifyCosignature(cp: CheckpointBody, cs: Cosignature): boolean {
-  return verifyObject(cp, cs.signature, cs.witness);
+  return verifyObject(witnessSigned(WITNESS_COSIGNATURE_DOMAIN, cp), cs?.signature, cs?.witness);
 }
+
+/** Cosignature format of v0.2.2 and earlier: the bare checkpoint body. Used only by upgradeWitnessStateV1. */
+const verifyLegacyCosignature = (cp: CheckpointBody, cs: Cosignature): boolean => verifyObject(cp, cs?.signature, cs?.witness);
 
 const keyOf = (issuer: string, subject: string) => `${issuer}|${subject}`;
 /** Same conflict found from either side gets one key, so evidence is not double-counted. */
@@ -154,7 +174,7 @@ export class InMemoryMonotonicCounter implements MonotonicCounter {
 /** Proof that a signer holds the private key for the public key it claims. */
 function provesPossession(signer: WitnessSigner): boolean {
   if (!signer || !isHex(signer.publicKeyHex, 32) || typeof signer.sign !== "function") return false;
-  const challenge = { purpose: "witness-key-possession", nonce: randomBytes(16).toString("hex") };
+  const challenge = witnessSigned(WITNESS_KEY_POSSESSION_DOMAIN, { nonce: randomBytes(16).toString("hex") });
   try {
     return verifyObject(challenge, signer.sign(challenge), signer.publicKeyHex);
   } catch {
@@ -167,7 +187,8 @@ function provesPossession(signer: WitnessSigner): boolean {
 // ---------------------------------------------------------------------------
 
 export const WITNESS_STATE_FORMAT = "agent-reputation-witness-state";
-export const WITNESS_STATE_VERSION = 1;
+/** Version 2: the state signature and cosignatures are domain-separated (F-8). Version 1 states: see upgradeWitnessStateV1. */
+export const WITNESS_STATE_VERSION = 2;
 
 /** Serialisable, non-secret witness state. Contains no private key material. */
 export interface WitnessState {
@@ -198,7 +219,7 @@ type UnsignedState = Omit<WitnessState, "signature">;
 
 /** Sign a state body with the witness key. Exported so tests can show that content checks are not bypassed by a valid signature. */
 export function signWitnessState(body: UnsignedState, signer: WitnessSigner): WitnessState {
-  return { ...body, signature: signer.sign(body) };
+  return { ...body, signature: signer.sign(witnessSigned(WITNESS_STATE_SIGNATURE_DOMAIN, body)) };
 }
 
 const isPlain = (v: unknown): v is Record<string, unknown> =>
@@ -220,11 +241,18 @@ const hasExactFields = (o: object, fields: readonly string[]): boolean => {
 
 /** Full validation of persisted witness state. Returns problems found; empty means valid. */
 export function validateWitnessState(state: unknown, expectedWitnessId: string): string[] {
+  return validateState(state, expectedWitnessId, WITNESS_STATE_VERSION);
+}
+
+/** Version 1 (v0.2.2 and earlier): untagged state signature and cosignatures. */
+function validateState(state: unknown, expectedWitnessId: string, version: 1 | 2): string[] {
   if (!isPlain(state)) return ["state is not an object"];
   const st = state as unknown as WitnessState;
-  if (st.format !== WITNESS_STATE_FORMAT || st.version !== WITNESS_STATE_VERSION) {
-    return [`incompatible state format: ${String(st.format)} v${String(st.version)}`];
+  if (st.format !== WITNESS_STATE_FORMAT || (st.version as number) !== version) {
+    const hint = version === 2 && (st.version as number) === 1 ? " (untagged signatures from v0.2.2 or earlier: upgrade it with upgradeWitnessStateV1)" : "";
+    return [`incompatible state format: ${String(st.format)} v${String(st.version)}${hint}`];
   }
+  const cosigned = version === 2 ? verifyCosignature : verifyLegacyCosignature;
   if (!hasExactFields(st, WITNESS_STATE_FIELDS)) return ["state has missing or unexpected fields"]; // F-9
   if (!isHex(st.witnessId, 32)) return ["witnessId is malformed"];
   if (st.witnessId !== expectedWitnessId) return ["signing key does not match the witness identity in the state"];
@@ -232,7 +260,7 @@ export function validateWitnessState(state: unknown, expectedWitnessId: string):
   const { signature, ...body } = st;
   let signed = false;
   try {
-    signed = verifyObject(body, signature, st.witnessId);
+    signed = verifyObject(version === 2 ? witnessSigned(WITNESS_STATE_SIGNATURE_DOMAIN, body) : body, signature, st.witnessId);
   } catch {
     signed = false; // canonicalize refuses values outside the signed subset
   }
@@ -249,7 +277,7 @@ export function validateWitnessState(state: unknown, expectedWitnessId: string):
     }
     if (l.key !== keyOf(cp.body.issuer, cp.body.subject) || keys.has(l.key)) errors.push("log entry key is wrong or duplicated");
     keys.add(l.key);
-    if (!Array.isArray(l.latest.cosignatures) || !l.latest.cosignatures.some((c) => c?.witness === st.witnessId && verifyCosignature(cp.body, c))) {
+    if (!Array.isArray(l.latest.cosignatures) || !l.latest.cosignatures.some((c) => c?.witness === st.witnessId && cosigned(cp.body, c))) {
       errors.push("log entry lacks this witness's valid cosignature");
     }
     if (!Array.isArray(l.chain) || l.chain.length !== cp.body.size || !l.chain.every((h) => isHex(h, 32)) || headsFrom(l.chain)[cp.body.size] !== cp.body.head) {
@@ -259,6 +287,43 @@ export function validateWitnessState(state: unknown, expectedWitnessId: string):
   if (!st.seen.every((cp) => verifyCheckpoint(cp))) errors.push("seen contains an invalid checkpoint");
   if (!st.evidence.every((e) => verifyEquivocationProof(e))) errors.push("evidence contains an invalid equivocation proof");
   return errors;
+}
+
+/**
+ * Upgrade a version-1 state (v0.2.2 and earlier) to version 2. The state is first validated in
+ * full under the version-1 rules, including the exact field set that blocks F-9 forgeries. Then
+ * this witness's cosignature on every log entry is re-made in the cosignature domain, `stateSeq`
+ * is increased by one (the upgrade is a state change) and the state is signed in the state
+ * domain. With a rollback counter, pass it: an input older than the counter is refused (with the
+ * +1 it would otherwise pass restore). With a store, upgrade the current record's state and write
+ * the result with compareAndSwap from that record's commitment: an older snapshot has another
+ * commitment, so the swap refuses it.
+ */
+export function upgradeWitnessStateV1(state: unknown, signer: WitnessSigner, opts: { rollbackGuard?: MonotonicCounter } = {}): WitnessState {
+  if (!provesPossession(signer)) throw new WitnessStateError("signer cannot prove possession of the key for its public key");
+  const errors = validateState(state, signer.publicKeyHex, 1);
+  if (errors.length > 0) throw new WitnessStateError(`invalid version-1 witness state: ${errors.join("; ")}`);
+  // The upgrade adds 1 to stateSeq, so without this check a snapshot one step older than the
+  // counter would come out equal to it and pass the restore check.
+  const seq = (state as WitnessState).stateSeq;
+  if (opts.rollbackGuard && seq < opts.rollbackGuard.read()) {
+    throw new WitnessStateError(`rollback: version-1 state ${seq} is older than the last exported or committed state ${opts.rollbackGuard.read()}`);
+  }
+  const { signature: _signature, ...v1 } = structuredClone(state) as WitnessState;
+  const id = signer.publicKeyHex;
+  const body: UnsignedState = {
+    ...v1,
+    version: WITNESS_STATE_VERSION,
+    stateSeq: v1.stateSeq + 1,
+    logs: v1.logs.map((l) => ({
+      ...l,
+      latest: {
+        checkpoint: l.latest.checkpoint,
+        cosignatures: [{ witness: id, signature: signer.sign(witnessSigned(WITNESS_COSIGNATURE_DOMAIN, l.latest.checkpoint.body)) }],
+      },
+    })),
+  };
+  return signWitnessState(body, signer);
 }
 
 // ---------------------------------------------------------------------------
@@ -384,6 +449,8 @@ export class Witness {
   #store: WitnessStateStore | undefined;
   /** Commitment of the last state this instance committed or restored from (null before the first commit). */
   #committed: string | null = null;
+  /** stateSeq of that state (-1 before the first commit). Compared with the rollback counter. */
+  #committedSeq = -1;
   /** Set once a commit fails: this instance may diverge from the committed state. */
   #fenced: string | undefined;
 
@@ -423,7 +490,7 @@ export class Witness {
     if (errors.length > 0) throw new WitnessStateError(`invalid witness state: ${errors.join("; ")}`);
     const st = structuredClone(state) as WitnessState;
     if (opts.rollbackGuard && st.stateSeq < opts.rollbackGuard.read()) {
-      throw new WitnessStateError(`rollback: state ${st.stateSeq} is older than the last exported state ${opts.rollbackGuard.read()}`);
+      throw new WitnessStateError(`rollback: state ${st.stateSeq} is older than the last exported or committed state ${opts.rollbackGuard.read()}`);
     }
     let committed: string | null = null;
     if (opts.stateStore) {
@@ -439,6 +506,9 @@ export class Witness {
         );
       }
       committed = commitment;
+      // Bring the counter up to the state being restored before it can answer anything, so a
+      // counter that lagged (an advance failed after a store write) cannot leave a rollback window.
+      opts.rollbackGuard?.advance(st.stateSeq);
     }
     const { stateStore: _store, ...rest } = opts;
     const w = new Witness(name, { ...rest, signer });
@@ -448,6 +518,7 @@ export class Witness {
     w.stateSeq = st.stateSeq;
     w.#store = opts.stateStore;
     w.#committed = committed;
+    w.#committedSeq = committed === null ? -1 : st.stateSeq;
     return w;
   }
 
@@ -499,7 +570,10 @@ export class Witness {
     const store = this.#store;
     if (store === undefined) return true;
     try {
-      return (store.read(this.id)?.commitment ?? null) === this.#committed;
+      if ((store.read(this.id)?.commitment ?? null) !== this.#committed) return false;
+      // Store rollback: the store holds this instance's state, but a later state was committed
+      // (the counter has moved past it), so the store was rewound. Not current.
+      return this.rollbackGuard === undefined || this.#committedSeq >= this.rollbackGuard.read();
     } catch {
       return false; // the current state cannot be established: fail closed
     }
@@ -522,6 +596,22 @@ export class Witness {
     const store = this.#store;
     if (store === undefined) return;
     this.#assertNotFenced();
+    const guard = this.rollbackGuard;
+    if (guard !== undefined) {
+      // Store rollback (limitation 10d c): with a counter outside the store's trust domain, a
+      // state older than the last committed one cannot be extended, even if the store holds it.
+      let floor: number;
+      try {
+        floor = guard.read();
+      } catch (e) {
+        this.#fenced = "the rollback counter cannot be read, so the store's freshness is unknown";
+        throw new WitnessStateConflictError(`${this.#fenced}: ${(e as Error)?.message ?? String(e)}`);
+      }
+      if (this.#committed === null ? floor > 0 : this.#committedSeq < floor) {
+        this.#fenced = `state ${this.#committedSeq} is older than the rollback counter ${floor}: the store was rolled back or another instance committed`;
+        throw new WitnessStateConflictError(`rollback refused: ${this.#fenced}`);
+      }
+    }
     const state = this.#snapshot();
     const commitment = witnessStateCommitment(state);
     let ok: boolean;
@@ -536,20 +626,36 @@ export class Witness {
       throw new WitnessStateConflictError(`fork refused: ${this.#fenced}`);
     }
     this.#committed = commitment;
+    this.#committedSeq = state.stateSeq;
+    if (guard !== undefined) {
+      // Advance the counter BEFORE the result is released. If this fails, the store already holds
+      // the new state, but no cosignature leaves, so a rollback to the previous state loses nothing
+      // released; the instance is fenced and must be reloaded.
+      try {
+        guard.advance(state.stateSeq);
+      } catch (e) {
+        this.#fenced = "the rollback counter could not be advanced after the commit";
+        throw new WitnessStateConflictError(`${this.#fenced}: ${(e as Error)?.message ?? String(e)}`);
+      }
+    }
   }
 
-  /** Equivocation proofs this witness holds. Refused by a fenced instance and, with a store, unless this instance is current. */
+  /**
+   * Equivocation proofs this witness holds. Refused by a fenced instance and, with a store, unless
+   * this instance is current. Returns copies (review finding F-10): a caller cannot change the
+   * witness's own state through an answer.
+   */
   evidence(): EquivocationProof[] {
     this.#assertNotFenced(); // a fenced instance may hold evidence that was never committed
     this.#assertCurrent();
-    return [...this.evidenceByKey.values()];
+    return structuredClone([...this.evidenceByKey.values()]);
   }
 
   /** Issuer checkpoints this witness has received. Refused by a fenced instance and, with a store, unless this instance is current. */
   seenCheckpoints(): Checkpoint[] {
     this.#assertNotFenced();
     this.#assertCurrent();
-    return [...this.seen];
+    return structuredClone(this.seen); // copies (F-10)
   }
 
   private record(proof: EquivocationProof): EquivocationProof {
@@ -575,7 +681,7 @@ export class Witness {
       cp.body.size === state.chain.length
         ? { a: cp, b: state.latest.checkpoint }
         : { a: cp, b: state.latest.checkpoint, bChain: [...state.chain] };
-    return verifyEquivocationProof(proof) ? proof : undefined;
+    return verifyEquivocationProof(proof) ? structuredClone(proof) : undefined; // a copy (F-10)
   }
 
   /**
@@ -590,7 +696,15 @@ export class Witness {
     let failure: unknown;
     let failed = false;
     try {
-      cosig = this.#apply(cp, extensionProof);
+      // F-10: work on copies, so a caller that changes its objects later cannot change this
+      // witness's state (seen, logs, evidence). Values structuredClone refuses are malformed.
+      let input: { cp: Checkpoint; extensionProof: string[] };
+      try {
+        input = structuredClone({ cp, extensionProof });
+      } catch {
+        throw new WitnessRejection("malformed checkpoint or consistency proof");
+      }
+      cosig = this.#apply(input.cp, input.extensionProof);
     } catch (e) {
       failure = e;
       failed = true;
@@ -600,7 +714,7 @@ export class Witness {
     // are committed too, so evidence is durable.
     if (this.stateSeq !== before) this.#commit();
     if (failed) throw failure;
-    return cosig!;
+    return structuredClone(cosig!); // a copy (F-10): the stored cosignature stays the witness's own
   }
 
   #apply(cp: Checkpoint, extensionProof: string[]): Cosignature {
@@ -626,7 +740,7 @@ export class Witness {
     const held = state.chain.length;
     if (cp.body.size <= held) {
       const conflict = this.proofAgainst(cp);
-      if (conflict) throw new EquivocationError(this.record(conflict));
+      if (conflict) throw new EquivocationError(structuredClone(this.record(conflict))); // a copy (F-10)
       if (cp.body.size < held) throw new WitnessRejection("rollback: checkpoint is older than the latest cosigned one");
       if (cp.body.issuedAt < state.latest.checkpoint.body.issuedAt) {
         throw new WitnessRejection("replay: checkpoint is older than the latest cosigned one");
@@ -641,7 +755,7 @@ export class Witness {
   }
 
   private accept(k: string, cp: Checkpoint, chain: string[]): Cosignature {
-    const cosig: Cosignature = { witness: this.id, signature: this.#signer.sign(cp.body) };
+    const cosig: Cosignature = { witness: this.id, signature: this.#signer.sign(witnessSigned(WITNESS_COSIGNATURE_DOMAIN, cp.body)) };
     this.logs.set(k, { latest: { checkpoint: cp, cosignatures: [cosig] }, chain });
     this.stateSeq++;
     return cosig;
@@ -656,7 +770,8 @@ export class Witness {
     if (this.#fenced !== undefined) return undefined; // a fenced instance may hold uncommitted cosignatures: answer nothing
     if (!this.#isCurrent()) return undefined; // a stale instance could hide a newer committed checkpoint: answer nothing
     this.lookupLog.push({ requester, issuer, subject, at: this.clock() });
-    return this.logs.get(keyOf(issuer, subject))?.latest;
+    const latest = this.logs.get(keyOf(issuer, subject))?.latest;
+    return latest === undefined ? undefined : structuredClone(latest); // a copy (F-10)
   }
 
   /**
@@ -678,11 +793,11 @@ export class Witness {
     }
     const before = [a.stateSeq, b.stateSeq];
     for (const p of found.values()) {
-      a.record(p);
-      b.record(p);
+      a.record(structuredClone(p)); // each witness keeps its own copy (F-10)
+      b.record(structuredClone(p));
     }
     if (a.stateSeq !== before[0]) a.#commit();
     if (b.stateSeq !== before[1]) b.#commit();
-    return [...found.values()];
+    return structuredClone([...found.values()]);
   }
 }
