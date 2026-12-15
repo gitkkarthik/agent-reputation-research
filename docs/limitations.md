@@ -41,7 +41,7 @@ A real anchor must meet all of these:
 - (b) It never lowers, re-uses or resets a value.
 - (c) It is durable, and nobody who can write, restore or replace the state store, the witness host or their backups can roll it back. It needs its own trust domain: for example a TPM NV index under an owner policy, an HSM counter object, or a register in a separately administered, consensus-backed service.
 - (d) Its reads are linearizable.
-- (e) Every instance of one witness identity uses the same anchor.
+- (e) Every instance of one witness identity uses the same anchor. A misconfigured instance started with the store but without `stateAnchor` bypasses the anchor: it loads and commits from the store alone, so after a store rollback it can sign a fork. Anchored instances then halt, because the store no longer matches the anchor. Nothing in the store marks an identity as anchored.
 
 **Anchor compromise.**
 - If the anchor and the store are rolled back or rewritten together, the old state becomes current again and a fork can be signed, exactly as without an anchor.
@@ -49,10 +49,11 @@ A real anchor must meet all of these:
 - If the anchor is unavailable, nothing commits and nothing is answered.
 
 **Availability risks.**
-- A crash after the anchor advanced and before the store write leaves the store behind the anchor. A live instance can finish with `completePendingCommit()`. After a process crash, `Witness.recover` needs the exact anchored state, for example from an operator's write-ahead copy.
-- If that state is lost, the identity is halted for good, because the situation cannot be told apart from a store rollback past a state whose cosignatures may have been read. Retire the key.
+- A crash after the anchor advanced and before the store write leaves the store behind the anchor. A live instance can finish with `completePendingCommit()`. After a process crash, `Witness.recoverByReplay` rebuilds the state by replaying the resubmitted checkpoints on the previous state. The result is used only if it matches the anchor exactly; the replay's cosignatures never leave the function. Only states reached by `submit` can be rebuilt this way. Do **not** keep a copy of a pending state written before the anchor advanced: it would hold a readable cosignature the anchor does not cover, which is the F-11 window again.
+- If the state cannot be reproduced, the identity is halted for good, because the situation cannot be told apart from a store rollback past a state whose cosignatures may have been read. Retire the key.
 - Every commit costs two compare-and-swaps and two reads. Every lookup costs one store read and one anchor read.
-- Migration with `Witness.anchorExisting` trusts the store as it is at that moment.
+- Migration with `Witness.anchorExisting` trusts the store as it is at that moment. For a store-plus-counter setup from `master`, pass the old counter (`legacyRollbackGuard`): a store below it is refused. A store rewound inside the F-11 window equals the lagging counter and cannot be detected.
+- The leakage benchmark runs witnesses with no store or anchor, so it does not measure this path. The cost above is computed from the protocol, not measured.
 
 10e. **Witness signing-key rotation is not supported.** Witness identity is its public key, and the store is keyed by it. A new key is a new witness with empty state. Carrying state and commitment history to a new key would need a signed handover statement, which is not designed.
 

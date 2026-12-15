@@ -34,7 +34,7 @@ class ScriptedStore implements WitnessStateStore {
   beforeWrite: (() => void) | undefined;
   /** Runs after a successful write; throw to model a lost acknowledgement. */
   afterWrite: (() => void) | undefined;
-  /** The last record any instance tried to write (a stand-in for an operator's write-ahead copy). */
+  /** The last record any instance tried to write (used only by the read-back tamper test). */
   lastAttempt: CommittedWitnessState | undefined;
   read(id: string) {
     const r = this.records.get(id);
@@ -242,10 +242,12 @@ describe("Failure points of the anchored commit, with recovery after each (8)", 
     assert.throws(() => Witness.recover("R", a.store, a.anchor, a.signer, before.store.state, { clock: a.clock }), /not the anchored state/);
     assert.throws(() => new Witness("N", { signer: a.signer, stateStore: new ScriptedStore(), ...a.opts }), /already has an anchored state/);
     assert.throws(() => Witness.anchorExisting(a.store, a.anchor, a.signer), /already holds a value/);
-    // With the exact anchored state (here the write-ahead copy), recovery succeeds.
-    const wal = a.store.lastAttempt!;
-    assert.equal(wal.commitment, anchoredValue.commitment);
-    const r = Witness.recover("R", a.store, a.anchor, a.signer, wal.state, { clock: a.clock });
+    // A replay of the wrong submission does not reproduce the anchor: refused, nothing written, nothing returned.
+    assert.throws(() => Witness.recoverByReplay("R", a.store, a.anchor, a.signer, before.store.state, [{ checkpoint: a.cb, extensionProof: a.pb }], { clock: a.clock }), /did not reproduce/);
+    assert.deepEqual(a.store.read(a.id), before.store);
+    // Replaying the issuer's resubmission on the previous state reproduces the anchored state exactly.
+    const r = Witness.recoverByReplay("R", a.store, a.anchor, a.signer, before.store.state, [{ checkpoint: a.ca, extensionProof: a.pa }], { clock: a.clock });
+    assert.deepEqual(a.anchor.read(a.id), anchoredValue, "the anchor did not move during recovery");
     assert.equal(r.latest(a.honest.id, S, "v")!.checkpoint.body.size, 2);
     assert.throws(() => r.submit(a.cb, a.pb), { name: "EquivocationError" });
   });
@@ -273,7 +275,7 @@ describe("Failure points of the anchored commit, with recovery after each (8)", 
     assert.match(tryCall(() => a.w.submit(a.ca, a.pa)).error!, /fork refused: another instance committed/);
     assert.throws(() => a.w.completePendingCommit(), /holds neither the previous nor the pending state/);
     assert.throws(() => a.load()); // inconsistent record
-    const r = Witness.recover("R", a.store, a.anchor, a.signer, a.store.lastAttempt!.state, { clock: a.clock });
+    const r = Witness.recoverByReplay("R", a.store, a.anchor, a.signer, before.store.state, [{ checkpoint: a.ca, extensionProof: a.pa }], { clock: a.clock });
     assert.equal(r.latest(a.honest.id, S, "v")!.checkpoint.body.size, 2);
   });
 
@@ -379,6 +381,31 @@ describe("Configuration and migration", () => {
     const w = Witness.load("W", store, signer, { clock: sc.clock, stateAnchor: anchor });
     assert.ok(verifyCosignature(sc.ca.body, w.submit(sc.ca, sc.pa)));
     assert.equal(anchor.read(signer.publicKeyHex)!.commitment, store.read(signer.publicKeyHex)!.commitment);
+  });
+
+  test("master's store + counter setup: anchorExisting with the old counter refuses a store below it", () => {
+    const sc = world();
+    const signer = LocalKeySigner.generate();
+    const id = signer.publicKeyHex;
+    const store = new ScriptedStore();
+    const counter = new InMemoryMonotonicCounter();
+    const W = WitnessMaster as unknown as typeof Witness;
+    const w = new W("W", { signer, clock: sc.clock, stateStore: store, rollbackGuard: counter } as never);
+    w.submit(sc.c1, sc.p1);
+    const older = store.read(id)!;
+    w.submit(sc.ca, sc.pa);
+    store.records.set(id, older); // rolled back before migration
+    const anchor = new InMemoryWitnessStateAnchor();
+    assert.throws(() => Witness.anchorExisting(store, anchor, signer, { legacyRollbackGuard: counter }), /rollback/);
+    assert.equal(anchor.read(id), undefined);
+  });
+
+  test("mixed configuration (limitation 10h e): an instance without the anchor bypasses it; anchored instances then halt", () => {
+    const a = anchored();
+    const rogue = Witness.load("NoAnchor", a.store, a.signer, { clock: a.clock }); // misconfigured: store only
+    rogue.submit(a.ca, a.pa);
+    assert.throws(() => a.load(), /does not match the anchor/);
+    assert.equal(a.w.latest(a.honest.id, S, "v"), undefined);
   });
 
   test("a v0.2.2 (format 1) store record is refused by load and by anchorExisting; upgrade, then anchor", () => {

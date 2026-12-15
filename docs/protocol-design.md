@@ -154,14 +154,14 @@ Because the anchor moves first, no state the store ever holds is newer than the 
 | Failure | Store | Anchor | Released | Recovery |
 |---|---|---|---|---|
 | Anchor fails before advancing | previous | previous | nothing | `Witness.load` |
-| Anchor advanced, acknowledgement lost | previous | next | nothing | live instance: `completePendingCommit()`; else `Witness.recover` with the anchored state |
+| Anchor advanced, acknowledgement lost | previous | next | nothing | live instance: `completePendingCommit()`; else `Witness.recoverByReplay` |
 | Crash after the anchor, before the store write | previous | next | nothing | as above |
-| Store compare-and-swap refused (store changed) | other | next | nothing | `Witness.recover` with the anchored state |
+| Store compare-and-swap refused (store changed) | other | next | nothing | `Witness.recoverByReplay` from the previous state |
 | Store write done, acknowledgement lost | next | next | nothing (resubmit: heartbeat) | `Witness.load`, or `completePendingCommit()` |
 | Read-back mismatch | ? | ? | nothing | investigate; `Witness.load` refuses any mismatch |
 | Store rolled back later | older | current | — | put the anchored state back; otherwise halted |
 
-If the anchored state is lost, the identity is halted, and the anchor is never lowered. Conditions and the effect of compromising the anchor are in limitations 10h.
+`Witness.recoverByReplay(name, store, anchor, signer, base, steps)` replays the submissions on a private copy of a previous state, outside the anchor. It writes the result through `Witness.recover` only if its `stateSeq` and commitment equal the anchor, and it returns none of the replay's cosignatures. If the anchored state cannot be reproduced, the identity is halted, and the anchor is never lowered. Conditions and the effect of compromising the anchor are in limitations 10h.
 
 ### Stale lookups (VULN-I, unreleased fix after v0.2.2)
 

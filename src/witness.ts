@@ -627,11 +627,12 @@ export class Witness {
   /**
    * Recovery after a crash (process lost) between advancing the anchor and writing the store: the
    * anchor names a state the store does not hold. `state` must be EXACTLY the anchored state (same
-   * stateSeq and commitment), valid and signed by this witness: for example a copy the operator's
-   * write-ahead procedure kept. It is written to the store, then loaded with every check. If that
-   * state is not available, the identity cannot continue safely: this cannot be told apart from a
-   * store rollback past a state whose cosignatures may have been read, so the anchor is never
-   * lowered or reset. Retire the key and start a new witness identity instead.
+   * stateSeq and commitment), valid and signed by this witness; anything else is refused, so this
+   * cannot install another state. Normally the state comes from recoverByReplay. Do not keep a copy
+   * of a pending state written BEFORE the anchor advanced: it would hold a readable cosignature the
+   * anchor does not cover (the F-11 window again). If the anchored state cannot be reproduced, the
+   * identity cannot continue safely: this cannot be told apart from a store rollback past a state
+   * whose cosignatures may have been read, so the anchor is never lowered or reset. Retire the key.
    */
   static recover(
     name: string,
@@ -661,14 +662,56 @@ export class Witness {
   }
 
   /**
+   * Rebuild the anchored state after a crash by replaying, on a private copy of `base` (a valid
+   * state of this witness, for example the store's previous record or a backup), the submissions
+   * that led to it, in order (for example the checkpoints the issuers resubmit). The result is used
+   * only if its stateSeq and commitment equal the anchor exactly; it is then written with
+   * Witness.recover. The replay copy runs outside the anchor, so NOTHING it produces leaves this
+   * function: its cosignatures are discarded and a non-matching state is discarded, so the replay
+   * cannot be used to obtain cosignatures outside the commit protocol. Only states reached by
+   * `submit` can be replayed this way (a state reached by gossip would need the same gossip).
+   */
+  static recoverByReplay(
+    name: string,
+    store: WitnessStateStore,
+    anchor: WitnessStateAnchor,
+    signer: WitnessSigner,
+    base: unknown,
+    steps: { checkpoint: Checkpoint; extensionProof: string[] }[],
+    opts: Omit<WitnessOptions, "signer" | "seed" | "stateStore" | "stateAnchor" | "rollbackGuard"> = {},
+  ): Witness {
+    const anchored = anchor.read(signer.publicKeyHex);
+    if (anchored === undefined) throw new WitnessStateError("the anchor holds no state for this witness");
+    const replica = Witness.restore("replay", base, signer, { clock: opts.clock, maxClockSkewMs: opts.maxClockSkewMs });
+    for (const step of steps) {
+      try {
+        replica.submit(step.checkpoint, step.extensionProof); // the returned cosignature is discarded
+      } catch {
+        // rejections and equivocation evidence change state too; replay them as they happened
+      }
+    }
+    const rebuilt = replica.#snapshot();
+    if (!sameAnchor(anchored, { stateSeq: rebuilt.stateSeq, commitment: witnessStateCommitment(rebuilt) })) {
+      throw new WitnessStateConflictError("replay did not reproduce the anchored state: nothing was written, and the identity stays halted");
+    }
+    return Witness.recover(name, store, anchor, signer, rebuilt, opts);
+  }
+
+  /**
    * Migration: put an existing store (no anchor yet, for example from master before the F-11 fix)
    * under an anchor. The store's current record is validated in full and becomes the anchored
    * state. Explicit on purpose: it trusts the store as it is NOW, so if the store was already rolled
    * back, that older state is what gets anchored. Refused if the anchor already holds a value.
+   * Store + counter setups from master (7f932c3): pass the old counter as `legacyRollbackGuard`; a store
+   * below it was rolled back and is refused. A store rewound inside the F-11 window (equal to the
+   * lagging counter) cannot be detected this way.
    */
-  static anchorExisting(store: WitnessStateStore, anchor: WitnessStateAnchor, signer: WitnessSigner): void {
+  static anchorExisting(store: WitnessStateStore, anchor: WitnessStateAnchor, signer: WitnessSigner, opts: { legacyRollbackGuard?: MonotonicCounter } = {}): void {
     const head = store.read(signer.publicKeyHex);
     if (head === undefined) throw new WitnessStateError("state store has no committed state for this witness");
+    if (opts.legacyRollbackGuard && head.stateSeq < opts.legacyRollbackGuard.read()) {
+      throw new WitnessStateConflictError(`rollback: the store holds state ${head.stateSeq} but the old counter is at ${opts.legacyRollbackGuard.read()}: refusing to anchor it`);
+    }
     Witness.restore("anchor-migration", head.state, signer, { stateStore: store }); // full validation
     if (!anchor.compareAndSwap(signer.publicKeyHex, null, { stateSeq: head.stateSeq, commitment: head.commitment })) {
       throw new WitnessStateConflictError("the anchor already holds a value for this witness");

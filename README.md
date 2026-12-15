@@ -106,11 +106,11 @@ Requires Node.js ≥ 22.18.0 (`.nvmrc`, `engines`, `engine-strict`; `npm test` c
 
 ```sh
 npm ci
-npm test             # 195 passing, 0 failing, 1 todo (AT-05 goal); 196 tests (branch fix/rollback-anchor)
+npm test             # 197 passing, 0 failing, 1 todo (AT-05 goal); 198 tests (branch fix/rollback-anchor)
 npm run typecheck
 npm run vectors      # regenerate test-vectors/vectors.json (deterministic)
 npm run bench:leakage  # rewrites the tracked experiments/results/baseline.json
-node scripts/mutation-v0.2.2.mjs   # 36 safeguards (v0.2.2 and every later fix) disabled in turn; each must break a test
+node scripts/mutation-v0.2.2.mjs   # 38 safeguards (v0.2.2 and every later fix) disabled in turn; each must break a test
 ```
 
 ## Test vectors for independent implementations

@@ -52,6 +52,8 @@ const mutations = [
   ["new instance allowed over an anchored identity", "if (opts.stateAnchor && opts.stateAnchor.read(this.id) !== undefined) {", "if (false) {"],
   ["store accepted with a numeric counter", "if (opts.stateStore && opts.rollbackGuard) {", "if (false) {"],
   ["recover accepts a state that is not the anchored one", "if (!sameAnchor(anchored, { stateSeq: record.stateSeq, commitment: record.commitment })) {", "if (false) {"],
+  ["recoverByReplay accepts a state that does not match the anchor", "if (!sameAnchor(anchored, { stateSeq: rebuilt.stateSeq, commitment: witnessStateCommitment(rebuilt) })) {", "if (false) {"],
+  ["anchorExisting ignores the legacy counter", "if (opts.legacyRollbackGuard && head.stateSeq < opts.legacyRollbackGuard.read()) {", "if (false) {"],
   ["completePendingCommit ignores the anchor", "if (!sameAnchor(anchored, { stateSeq: p.stateSeq, commitment: p.commitment })) {", "if (false) {"],
   ["cosignature not domain-separated", "signature: this.#signer.sign(witnessSigned(WITNESS_COSIGNATURE_DOMAIN, cp.body)) };", "signature: this.#signer.sign(cp.body) };"],
 ];

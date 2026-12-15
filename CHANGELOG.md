@@ -67,12 +67,12 @@ Fixed after the review follow-up (branch `fix/rollback-anchor`, not merged):
   Any failure, or any uncertain outcome, fences the instance and releases nothing. Load refuses a store whose `stateSeq` or commitment differs from the anchor, and refuses a store when the anchor is empty.
 - **Recovery:**
   - `completePendingCommit()` lets a live, fenced instance finish a commit whose anchor advance succeeded.
-  - `Witness.recover(name, store, anchor, signer, anchoredState)` restores the store after a process crash, but only from the exact anchored state.
+  - `Witness.recoverByReplay(name, store, anchor, signer, base, steps)` restores the store after a process crash. It replays the resubmitted checkpoints on a previous state, accepts the result only if it matches the anchor exactly, and never returns the replay's cosignatures. `Witness.recover` writes an exact anchored state.
   - Without that state the identity stays halted. Retire the key; the anchor is never lowered.
-  - `Witness.anchorExisting` migrates an existing store explicitly.
+  - `Witness.anchorExisting` migrates an existing store explicitly. With `legacyRollbackGuard` (the counter from `master`), a store below that counter is refused.
 - **Breaking:** `stateStore` together with a numeric `rollbackGuard` is now refused as a configuration. `rollbackGuard` stays for the no-store mode (AT-08e).
 - **Not established:** `InMemoryWitnessStateAnchor` is a test double. It gives no real rollback resistance. Every guarantee depends on a real anchor meeting the contract in `docs/limitations.md` 10h.
-- **Tests:** `tests/rollback-anchor.test.ts` (18, including the before test against the frozen witness). In `tests/review-fixes.test.ts`, the five store-plus-counter tests from the first attempt were replaced by a configuration test, because that mode no longer exists. The mutation set is now 36: four counter mutations were removed with the mechanism, and twelve anchor mutations were added.
+- **Tests:** `tests/rollback-anchor.test.ts` (20, including the before test against the frozen witness). In `tests/review-fixes.test.ts`, the five store-plus-counter tests from the first attempt were replaced by a configuration test, because that mode no longer exists. The mutation set is now 38: four counter mutations were removed with the mechanism, and fourteen anchor and recovery mutations were added.
 - **Still open, found in the audit:**
   - **F-12 (low):** `proofAgainst()` answers from a fenced instance's uncommitted memory, and from a stale instance's view.
   - `exportState()` on an overtaken instance, or on one whose store was rewound, returns its older, genuinely signed state. It cannot be loaded against the anchor.
