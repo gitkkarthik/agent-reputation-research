@@ -24,6 +24,7 @@ const mutations = [
   ["overtaken instance still answers lookups", "if (!this.#isCurrent()) return undefined;", ""],
   ["store read failure treated as current", "return false; // the current state cannot be established: fail closed", "return true;"],
   ["overtaken instance still serves evidence", "this.#assertCurrent();\n    return [...this.evidenceByKey.values()];", "return [...this.evidenceByKey.values()];"],
+  ["fenced instance still serves evidence (review finding F-1)", "this.#assertNotFenced(); // a fenced instance may hold evidence that was never committed", ""],
   ["overtaken instance still gossips", "    a.#assertCurrent(); // a stale instance would compare against an outdated history\n    b.#assertCurrent();\n", ""],
 ];
 

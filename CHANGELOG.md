@@ -10,6 +10,10 @@ Fixed:
 
 Added: AT-08g-1 to AT-08g-6 and VULN-I before tests (`tests/v0.2.2-stale-lookup.test.ts`), the frozen v0.2.2 witness, and four mutations in `scripts/mutation-v0.2.2.mjs`.
 
+Fixed after review preparation (findings in `INDEPENDENT_REVIEW.md`):
+- F-1 (low): a fenced instance whose commit failed *before* the store write still matched the store, so `evidence()` and `seenCheckpoints()` answered from memory that was never committed. Both now refuse on a fenced instance, as `latest()`, `exportState()` and gossip already did. No verifier outcome depended on this: the verifier does not call these methods, and what they returned was self-verifying signed data. Regression test and mutation added.
+- F-2 to F-7 (documentation): README AT-03 no longer implies witness-state rollback is detected; I4 and the result statuses say `complete` is as of the reference checkpoint; limitation 10f says answers from different witnesses are not one snapshot; the threat-model header names the unreleased fix; the benchmark's overwrite of a tracked file and its untraceable recorded environment are stated; the v0.2 and v0.2.1 mutation tables are marked as manual runs with no script.
+
 Unchanged: without a `stateStore`, behaviour is exactly v0.2.1/v0.2.2. State, record, checkpoint and vector formats are unchanged; the v0.2 vectors regenerate byte for byte. No existing test was changed. AT-05 remains unresolved by design.
 
 ## 0.2.2 (security remediation)

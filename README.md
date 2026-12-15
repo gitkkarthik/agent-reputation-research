@@ -18,9 +18,9 @@ Verifier: asks every trusted witness for its latest checkpoint, needs a quorum o
           reproduces that head AND every smaller witnessed head.
 ```
 
-Results are `complete`, `incomplete` (the holder's presentation fails against an established reference) or `unverifiable` (no trustworthy reference could be established). Completeness is always relative to the declared policy: these accepted issuers, this pairwise subject, these witnesses.
+Results are `complete`, `incomplete` (the holder's presentation fails against an established reference) or `unverifiable` (no trustworthy reference could be established). Completeness is always relative to the declared policy: these accepted issuers, this pairwise subject, these witnesses. `complete` means complete **as of the reference checkpoint**: the largest checkpoint a quorum of trusted witnesses has cosigned, which may be up to `maxCheckpointAgeMs` old. Records the issuer logged after it, or never showed to a trusted witness, are outside that statement.
 
-Design, invariants (I1 to I7) and the hash chain vs Merkle tree trade-off: [`docs/protocol-design.md`](docs/protocol-design.md). Assumptions: [`docs/threat-model.md`](docs/threat-model.md). What it does not guarantee: [`docs/limitations.md`](docs/limitations.md). Test index: [`docs/tests.md`](docs/tests.md).
+Design, invariants (I1 to I7) and the hash chain vs Merkle tree trade-off: [`docs/protocol-design.md`](docs/protocol-design.md). Assumptions: [`docs/threat-model.md`](docs/threat-model.md). What it does not guarantee: [`docs/limitations.md`](docs/limitations.md). Test index: [`docs/tests.md`](docs/tests.md). For an outside reviewer: [`INDEPENDENT_REVIEW.md`](INDEPENDENT_REVIEW.md) (self-prepared; no independent review has happened yet).
 
 ## Results
 
@@ -28,7 +28,7 @@ Design, invariants (I1 to I7) and the hash chain vs Merkle tree trade-off: [`doc
 |---|---|---|
 | AT-01 | Hide adverse records, or a whole issuer | Detected (`incomplete`) |
 | AT-02 | Drop a sequence number / rewrite an outcome | Detected (`incomplete`) |
-| AT-03 | Replay an old checkpoint / issuer goes silent / witness rollback | Detected |
+| AT-03 | Replay an old issuer checkpoint / give a witness an older issuer checkpoint / issuer goes silent | Detected (`incomplete` / witness refuses / `unverifiable`). Rollback of a witness's *own state* is AT-08 and AT-08e |
 | AT-04 | Same-size equivocation, split view across witnesses | Detected, portable proof |
 | AT-06 | Issuer withholds its whole log so it reads as empty | Detected (`unverifiable`) |
 | AT-07 | Different-size equivocation (conflicting histories of different lengths) | Detected, portable proof |
@@ -83,7 +83,7 @@ Versions are tagged in git: `v0.1.0`, `v0.2.0`, `v0.2.1`, `v0.2.2`. There are no
 
 ### Cost (RQ4)
 
-`npm run bench:leakage` (timings vary by machine):
+`npm run bench:leakage` (timings vary by machine). The script overwrites the tracked file `experiments/results/baseline.json`, so running it leaves a diff. The timings below come from the first commit, and the environment that produced them was not recorded beyond the Node version written into that file, which cannot be traced. Only the leakage fields (lookups, size, what each party learns) are deterministic:
 
 | Records | Verify time | Presentation size | Witness lookups |
 |---|---|---|---|
@@ -97,10 +97,10 @@ Requires Node.js ≥ 22.18.0 (`.nvmrc`, `engines`, `engine-strict`; `npm test` c
 
 ```sh
 npm ci
-npm test             # 127 passing, 0 failing, 1 todo (AT-05 goal); 128 tests
+npm test             # 128 passing, 0 failing, 1 todo (AT-05 goal); 129 tests
 npm run typecheck
 npm run vectors      # regenerate test-vectors/vectors.json (deterministic)
-npm run bench:leakage
+npm run bench:leakage  # rewrites the tracked experiments/results/baseline.json
 node scripts/mutation-v0.2.2.mjs   # each v0.2.2 and stale-lookup safeguard disabled in turn must break a test
 ```
 
@@ -131,6 +131,7 @@ src/
 tests/                 research suite, v0.2, v0.2.1 and v0.2.2 security suites, stale-lookup suite, before/after suites, vectors
 scripts/               vector generator, leakage benchmark, v0.2.2 (and stale-lookup) mutation check
 docs/                  protocol design, threat model, limitations, test index
+review/                probe for review-preparation finding F-1
 ```
 
 ## Scope

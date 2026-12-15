@@ -229,3 +229,36 @@ describe("AT-08g stale lookups (an instance overtaken by another instance of the
     assert.throws(() => b2.submit(cb, proofB), EquivocationError, "the fork is still rejected");
   });
 });
+
+/** Store whose writes can be made to fail before anything is written (outcome unknown to the witness). */
+class CrashBeforeWriteStore implements WitnessStateStore {
+  crash = false;
+  readonly inner = new InMemoryWitnessStateStore();
+  read(id: string): CommittedWitnessState | undefined {
+    return this.inner.read(id);
+  }
+  compareAndSwap(id: string, expected: string | null, next: CommittedWitnessState): boolean {
+    if (this.crash) throw new Error("crash before write");
+    return this.inner.compareAndSwap(id, expected, next);
+  }
+}
+
+describe("Review finding F-1: a fenced instance serves no uncommitted state", () => {
+  test("after a crash before the write, the store still matches the instance, yet evidence() and seenCheckpoints() are refused", () => {
+    const store = new CrashBeforeWriteStore();
+    const { a, ca, cb, proofA, proofB, signer, issuer } = scenario("fixed", store);
+    a.submit(ca, proofA);
+    const committed = structuredClone(store.read(signer.publicKeyHex)!);
+    store.crash = true;
+    assert.throws(() => a.submit(cb, proofB), /outcome is unknown/);
+    store.crash = false;
+    // The write never happened: the store still holds the instance's last commitment.
+    assert.deepEqual(store.read(signer.publicKeyHex), committed);
+    assert.equal(committed.state.evidence.length, 0);
+    // In memory the instance recorded the equivocation and a third seen checkpoint; none of it is served.
+    assert.equal(a.latest(issuer, S, "v"), undefined);
+    assert.throws(() => a.evidence(), /fenced/);
+    assert.throws(() => a.seenCheckpoints(), /fenced/);
+    assert.throws(() => a.exportState(), /fenced/);
+  });
+});

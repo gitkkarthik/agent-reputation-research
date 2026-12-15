@@ -519,14 +519,16 @@ export class Witness {
     this.#committed = commitment;
   }
 
-  /** Equivocation proofs this witness holds. With a store, refused unless this instance is current. */
+  /** Equivocation proofs this witness holds. Refused by a fenced instance and, with a store, unless this instance is current. */
   evidence(): EquivocationProof[] {
+    this.#assertNotFenced(); // a fenced instance may hold evidence that was never committed
     this.#assertCurrent();
     return [...this.evidenceByKey.values()];
   }
 
-  /** Issuer checkpoints this witness has received. With a store, refused unless this instance is current. */
+  /** Issuer checkpoints this witness has received. Refused by a fenced instance and, with a store, unless this instance is current. */
   seenCheckpoints(): Checkpoint[] {
+    this.#assertNotFenced();
     this.#assertCurrent();
     return [...this.seen];
   }

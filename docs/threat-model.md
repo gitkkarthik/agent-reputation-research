@@ -1,4 +1,4 @@
-# Threat model (v0.2.2)
+# Threat model (v0.2.2, plus the unreleased VULN-I fix on `master`)
 
 ## Parties
 

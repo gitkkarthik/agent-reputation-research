@@ -17,7 +17,7 @@ This baseline applies established transparency-log techniques to reputation evid
 | I1 | No implicit completeness: no witnessed checkpoint means `unverifiable`, never "empty" | `verifier.ts` step 1 | AT-06, VULN-A |
 | I2 | Authenticated genesis: an empty history needs a signed, quorum-witnessed, fresh genesis checkpoint | `verifier.ts` steps 1, 3, 4; `wellFormedCheckpoint` | Genesis suite |
 | I3 | Append-only consistency: a larger checkpoint must be proven to extend every smaller witnessed checkpoint | `witness.ts` `submit`; `verifier.ts` step 6 | AT-07, VULN-B, VULN-E |
-| I4 | Fail closed: missing, invalid, stale, future-dated or inconsistent material never yields `complete` | `validatePolicy`, `verifier.ts` throughout | Quorum suite, VULN-C, VULN-D |
+| I4 | Fail closed: missing, invalid, expired (older than `maxCheckpointAgeMs`), future-dated or inconsistent material never yields `complete`. A reference that is within the window but behind the issuer's log *does* yield `complete` for that reference: see "Result statuses" | `validatePolicy`, `verifier.ts` throughout | Quorum suite, VULN-C, VULN-D |
 | I5 | Evidence preservation: conflicting signed checkpoints are kept and portable | `Witness.evidence`, `exportState`, `gossip` | AT-07 evidence and gossip tests |
 | I6 | Scoped guarantees: completeness is relative to accepted issuers, this pairwise subject and trusted witnesses | Policy model | All |
 | I7 | Identity continuity is unresolved: a new pairwise identity can obtain a clean history | Not enforced | AT-05 (todo goal test fails by design) |
@@ -44,7 +44,7 @@ Choosing the hash chain was the smallest correct change. It keeps the record and
 
 ### Result statuses
 
-- `complete`: all of the above hold for every accepted issuer.
+- `complete`: all of the above hold for every accepted issuer. It is complete **as of the reference checkpoint**, which may be up to `maxCheckpointAgeMs` old. If no trusted witness yet holds the issuer's newer checkpoint, records added after the reference are not covered (assumption 4 bounds this). If only a minority holds it, the result is `unverifiable` (VULN-E).
 - `incomplete`: the reference was established and the holder's presentation fails against it (missing, altered, duplicate or stale material).
 - `unverifiable`: the reference could not be established, or the issuer or witnesses misbehaved. This is not attributable to the holder.
 
@@ -112,7 +112,7 @@ The signature is excluded because it is derived from the body (Ed25519 is determ
 A witness with a store:
 
 1. **Commits before it releases.** `submit` applies the change in memory, signs the new state, and compare-and-swaps it against the last commitment this instance knows. Only then does it return the cosignature. Rejections that changed state (a `seen` entry, new evidence) are committed too.
-2. **Fences on failure.** If the swap fails (another instance committed first) or the store throws (the outcome is unknown), the instance is fenced. After that it throws on `submit`, `exportState` and `gossip`, and `latest` returns nothing, because its memory may hold a cosignature that was never committed.
+2. **Fences on failure.** If the swap fails (another instance committed first) or the store throws (the outcome is unknown), the instance is fenced. After that it throws on `submit`, `exportState`, `gossip`, `evidence` and `seenCheckpoints`, and `latest` returns nothing, because its memory may hold a cosignature, a `seen` entry or evidence that was never committed. (`evidence` and `seenCheckpoints` gained this check after review finding F-1: after a crash *before* the write the store still matches the instance, so the stale-lookup check alone did not refuse them.)
 3. **Restores only the current state.** `Witness.restore(…, { stateStore })` requires the state's commitment to equal the store's current commitment. It also checks the store record itself: its commitment must equal the commitment of its state, and its `stateSeq` must equal the state's. `Witness.load(name, store, signer)` restores from the store's current record.
 4. **Refuses a fresh start under a used identity.** `new Witness(…, { stateStore })` commits an empty state with expected commitment `null`, and is refused if the identity already has a record. Restarting empty is the AT-08 attack.
 
