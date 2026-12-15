@@ -1,6 +1,6 @@
 # Test index
 
-Run with `npm test` (Node ≥ 22.18; `pretest` checks this). The expected result is 117 passing, 0 failing, 1 todo (118 tests). The todo is AT-05's goal test, which fails by design.
+Run with `npm test` (Node ≥ 22.18; `pretest` checks this). The expected result is 127 passing, 0 failing, 1 todo (128 tests). At tag `v0.2.2` it was 117 passing, 0 failing, 1 todo (118 tests); the 10 new tests are the stale-lookup suite. The todo is AT-05's goal test, which fails by design.
 
 | File | What it covers |
 |---|---|
@@ -9,6 +9,7 @@ Run with `npm test` (Node ≥ 22.18; `pretest` checks this). The expected result
 | `tests/vulnerabilities-v0.1.test.ts` | Before/after: each attack is accepted by the frozen v0.1 code and rejected by v0.2 (VULN-A to VULN-F). |
 | `tests/v0.2.1-security.test.ts` | VULN-G before/after against the frozen v0.2.0 verifier; AT-09 to AT-09e quorum per exact statement; AT-08a to AT-08e witness key and state persistence. |
 | `tests/v0.2.2-security.test.ts` | VULN-H witness state fork: the cloned-witness attack against the frozen v0.2.1 witness, the same scenario against v0.2.2, and AT-08f-1 to AT-08f-8. |
+| `tests/v0.2.2-stale-lookup.test.ts` | VULN-I stale lookups (unreleased fix after v0.2.2): the attack against the frozen v0.2.2 witness, the verifier's independent defences (freshness, a second witness), and AT-08g-1 to AT-08g-6. |
 | `tests/vectors.test.ts` | v0.2 vectors (reproducible byte for byte); v0.1 vectors replayed with the frozen verifier; v0.1 vectors under v0.2 with the two expected changes. |
 
 ## Adversarial test IDs
@@ -38,6 +39,13 @@ Run with `npm test` (Node ≥ 22.18; `pretest` checks this). The expected result
 | AT-08f-6 | Separate in-memory counters, or separate stores, per clone | **Fork is signed (documented limitation)** |
 | AT-08f-7 | Recovery from the current commitment with the matching key | Succeeds; fork still rejected, evidence committed; wrong key and fresh start refused |
 | AT-08f-8 | `stateSeq`, `logs`, `seen` or `evidence` changed and re-signed with the real key, commitment not updated (copy or store record); commitment coverage of every field | Rejected |
+| VULN-I | Instance B overtaken by instance A (same key, same store); A commits an adverse checkpoint; the holder hides that record; B is the trusted witness | v0.2.2: B answers the old checkpoint, verdict `complete`. `master`: B gives no answer, verdict `unverifiable` |
+| AT-08g-1 | Two restored copies; A commits (a heartbeat, so the cosigned checkpoint itself is unchanged); B is asked | B gives no answer (`unverifiable` through B); A answers (`complete`). Conservative: B is refused even though its answer would have matched |
+| AT-08g-2 | A commits equivocation evidence about a conflicting checkpoint; B is asked | B's `latest`, `evidence`, `seenCheckpoints` and gossip refused (v0.2.2: 0 proofs instead of 1); the fork presentation is `unverifiable` with a proof through A |
+| AT-08g-3 | A commits a newer, non-conflicting adverse checkpoint; the holder hides it; B is asked | `unverifiable` through B (v0.2.2: `complete`); `incomplete`, missing seq 2, through A |
+| AT-08g-4 | The store changes before B attempts any write | Lookups refused; B's state, the store and `lookupLog` unchanged; B is not fenced until its first write, which compare-and-swap refuses |
+| AT-08g-5 | Store read throws, or returns no record | No answer, `unverifiable`; no write; when reads recover, B (still current) answers again |
+| AT-08g-6 | B reloads the latest committed state | Answers the current checkpoint and evidence; the hidden history is `incomplete`, the full one `complete`; A, now overtaken, is refused |
 | AT-09 | 3 witnesses on stale C1, 1 on fresh C2 (same size/head), quorum 3 | `unverifiable` |
 | AT-09a | Stale quorum + one fresh signature, quorum 2 | `unverifiable` (freshness judged on the quorum statement) |
 | AT-09b | Genuine fresh quorum on one statement | `complete` |
@@ -86,7 +94,28 @@ Each v0.2 fix was switched off in turn and the suite re-run. Every mutation prod
 | Fenced instance still answers lookups | 2 | VULN-H v0.2.2 scenario, AT-08f-5 (crash before write) |
 | New empty instance allowed for an identity with committed state | 1 | AT-08f-7 |
 
-The baseline run (no mutation) has 0 failing tests. The AT-05 goal test is a `todo` and is not counted.
+The baseline run (no mutation) has 0 failing tests. The AT-05 goal test is a `todo` and is not counted. (The table above is the run at tag `v0.2.2`.)
+
+### Mutation check on `master` (v0.2.2 plus the unreleased stale-lookup fix)
+
+The same script, with four more mutations for the stale-lookup check. Results on Node 22.22.0 (127 passing tests in the baseline run):
+
+| Safeguard disabled | Failing tests | Which tests fail |
+|---|---|---|
+| Store compare-and-swap ignores the expected commitment | 1 | AT-08f-1 (clone with a higher `stateSeq`) |
+| Store accepts an equal or lower sequence number | 1 | AT-08f-4 |
+| Restore skips the commitment-equality check | 3 | AT-08f-2, AT-08f-4, AT-08f-8 (re-signed field edits) |
+| Restore skips the store-record consistency check | 2 | AT-08f-5 (torn record), AT-08f-8 (re-signed field edits) |
+| Commitment leaves out `evidence` | 2 | AT-08f-8 (re-signed field edits), AT-08f-8 (commitment coverage) |
+| Cosignature released even when the commit fails | 7 | VULN-H v0.2.2 scenario, AT-08f-1 (both cases), AT-08f-3, AT-08f-5 (crash before write), AT-08f-5 (crash after write), AT-08g-4 |
+| Fenced instance still answers lookups | 1 | AT-08f-5 (crash before write) |
+| New empty instance allowed for an identity with committed state | 1 | AT-08f-7 |
+| Overtaken instance still answers lookups | 6 | AT-08g-1 to AT-08g-6 |
+| Store read failure treated as current | 1 | AT-08g-5 |
+| Overtaken instance still serves evidence | 3 | AT-08g-2, AT-08g-4, AT-08g-5 |
+| Overtaken instance still gossips | 1 | AT-08g-2 |
+
+"Fenced instance still answers lookups" now breaks 1 test instead of 2. In the VULN-H v0.2.2 scenario the losing clone is both fenced and overtaken, so the new check also refuses its lookup. Every safeguard still breaks at least one test.
 
 ## Changes to pre-existing tests in v0.2
 
@@ -103,3 +132,7 @@ No assertion changed. The `state` constructor option was removed, so three resto
 ## Changes to pre-existing tests in v0.2.2
 
 None. No existing test file was edited. Without a `stateStore`, the witness behaves exactly as in v0.2.1, and the v0.2 vectors regenerate byte for byte.
+
+## Changes to pre-existing tests after v0.2.2 (unreleased)
+
+None. No existing test file was edited; the new tests are in a new file. Without a `stateStore`, the witness behaves exactly as in v0.2.2, and the v0.2 vectors regenerate byte for byte.

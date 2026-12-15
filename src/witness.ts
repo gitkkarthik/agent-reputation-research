@@ -459,13 +459,39 @@ export class Witness {
       stateSeq: this.stateSeq,
       logs: [...this.logs.entries()].map(([key, s]) => ({ key, latest: s.latest, chain: s.chain })),
       seen: this.seen,
-      evidence: this.evidence(),
+      evidence: [...this.evidenceByKey.values()],
     }) as UnsignedState;
     return signWitnessState(body, this.#signer);
   }
 
   #assertNotFenced(): void {
     if (this.#fenced !== undefined) throw new WitnessStateConflictError(`witness instance is fenced: ${this.#fenced}`);
+  }
+
+  /**
+   * v0.2.2 follow-up (stale lookups): with a store, an instance answers from its memory only
+   * while the store still holds the state this instance last committed or restored. If
+   * another instance of the same identity has committed since, or the store cannot be read,
+   * this instance's view may be stale and it must not answer. Reads only: it never fences,
+   * never logs, and never changes state. Always true without a store (v0.2.1 behaviour).
+   * Sound only if the store read is linearizable (see docs/limitations.md, 10f).
+   */
+  #isCurrent(): boolean {
+    const store = this.#store;
+    if (store === undefined) return true;
+    try {
+      return (store.read(this.id)?.commitment ?? null) === this.#committed;
+    } catch {
+      return false; // the current state cannot be established: fail closed
+    }
+  }
+
+  #assertCurrent(): void {
+    if (!this.#isCurrent()) {
+      throw new WitnessStateConflictError(
+        "lookup refused: this instance is not at the current committed state (another instance committed, or the store is unavailable): reload with Witness.load",
+      );
+    }
   }
 
   /**
@@ -493,11 +519,15 @@ export class Witness {
     this.#committed = commitment;
   }
 
+  /** Equivocation proofs this witness holds. With a store, refused unless this instance is current. */
   evidence(): EquivocationProof[] {
+    this.#assertCurrent();
     return [...this.evidenceByKey.values()];
   }
 
+  /** Issuer checkpoints this witness has received. With a store, refused unless this instance is current. */
   seenCheckpoints(): Checkpoint[] {
+    this.#assertCurrent();
     return [...this.seen];
   }
 
@@ -594,9 +624,14 @@ export class Witness {
     return cosig;
   }
 
-  /** Latest checkpoint this witness cosigned for (issuer, subject). Every lookup is logged. */
+  /**
+   * Latest checkpoint this witness cosigned for (issuer, subject). Every answered lookup is
+   * logged. Returns undefined (no answer) from a fenced instance, and, with a store, from an
+   * instance that is not at the current committed state or cannot read the store.
+   */
   latest(issuer: string, subject: string, requester: string): CosignedCheckpoint | undefined {
     if (this.#fenced !== undefined) return undefined; // a fenced instance may hold uncommitted cosignatures: answer nothing
+    if (!this.#isCurrent()) return undefined; // a stale instance could hide a newer committed checkpoint: answer nothing
     this.lookupLog.push({ requester, issuer, subject, at: this.clock() });
     return this.logs.get(keyOf(issuer, subject))?.latest;
   }
@@ -607,6 +642,10 @@ export class Witness {
    * sizes. Proofs are kept by both witnesses.
    */
   static gossip(a: Witness, b: Witness): EquivocationProof[] {
+    a.#assertNotFenced();
+    b.#assertNotFenced();
+    a.#assertCurrent(); // a stale instance would compare against an outdated history
+    b.#assertCurrent();
     const found = new Map<string, EquivocationProof>();
     for (const [mine, theirs] of [[a, b], [b, a]] as const) {
       for (const cp of theirs.seen) {
@@ -614,8 +653,6 @@ export class Witness {
         if (proof) found.set(proofKey(proof), proof);
       }
     }
-    a.#assertNotFenced();
-    b.#assertNotFenced();
     const before = [a.stateSeq, b.stateSeq];
     for (const p of found.values()) {
       a.record(p);

@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+Not tagged. `package.json` stays at 0.2.2; the proposed tag for this entry is `v0.2.3`.
+
+Fixed:
+- VULN-I stale witness lookups (reported as a possible weakness after v0.2.2; confirmed). Two instances of one witness identity loaded from the same committed state and sharing one store: after instance A committed a newer state, instance B, which had not tried to write and so was not fenced, still answered `latest()` from its older state. A checkpoint A had cosigned (for example one adding an adverse record) was then invisible through B. With B as the only trusted witness, or with stale instances making up the quorum, a presentation that hid the new record verified as `complete` while the issuer's newer checkpoint was inside the freshness window. B also served incomplete `evidence()`. Reproduced against the frozen v0.2.2 witness (`src/baseline-v0.2.2/`).
+- Fix: with a `stateStore`, `latest()` answers only while the store's current commitment equals the commitment this instance last committed or restored. Otherwise, or if the store read throws or finds no record, it returns `undefined`. `evidence()`, `seenCheckpoints()` and `Witness.gossip` throw `WitnessStateConflictError` in the same cases. A refused lookup does not fence the instance, write to the store, change state or add to `lookupLog`. The next write still goes through compare-and-swap, which refuses it.
+
+Added: AT-08g-1 to AT-08g-6 and VULN-I before tests (`tests/v0.2.2-stale-lookup.test.ts`), the frozen v0.2.2 witness, and four mutations in `scripts/mutation-v0.2.2.mjs`.
+
+Unchanged: without a `stateStore`, behaviour is exactly v0.2.1/v0.2.2. State, record, checkpoint and vector formats are unchanged; the v0.2 vectors regenerate byte for byte. No existing test was changed. AT-05 remains unresolved by design.
+
 ## 0.2.2 (security remediation)
 
 Fixed:

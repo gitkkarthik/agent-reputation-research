@@ -20,6 +20,11 @@ const mutations = [
   ["cosignature released even when the commit fails", "if (this.stateSeq !== before) this.#commit();", "if (this.stateSeq !== before) try { this.#commit(); } catch { /* released anyway */ }"],
   ["fenced instance still answers lookups", "if (this.#fenced !== undefined) return undefined;", ""],
   ["new empty instance allowed for an identity with committed state", "if (opts.stateStore.read(this.id) !== undefined) {", "if (false) {"],
+  // v0.2.2 follow-up: stale lookups (AT-08g)
+  ["overtaken instance still answers lookups", "if (!this.#isCurrent()) return undefined;", ""],
+  ["store read failure treated as current", "return false; // the current state cannot be established: fail closed", "return true;"],
+  ["overtaken instance still serves evidence", "this.#assertCurrent();\n    return [...this.evidenceByKey.values()];", "return [...this.evidenceByKey.values()];"],
+  ["overtaken instance still gossips", "    a.#assertCurrent(); // a stale instance would compare against an outdated history\n    b.#assertCurrent();\n", ""],
 ];
 
 const run = () => {

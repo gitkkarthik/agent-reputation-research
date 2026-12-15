@@ -1,4 +1,4 @@
-# Protocol design (v0.2.1)
+# Protocol design (v0.2.2, plus the unreleased VULN-I fix on `master`)
 
 This baseline applies established transparency-log techniques to reputation evidence so that attacks can be measured against a common reference. None of the mechanisms here are new. The append-only log, signed tree heads, consistency checking and witness cosigning come from Certificate Transparency (RFC 6962 / RFC 9162) and its gossip and witnessing literature. Per-user histories in a privacy-aware directory come from CONIKS (Melara et al., USENIX Security 2015).
 
@@ -140,6 +140,12 @@ A witness with a store:
 
 Only the in-memory implementation exists in this repository. The interface is deliberately small enough to map onto the shared or consensus-backed rows of the table.
 
+### Stale lookups (VULN-I, unreleased fix after v0.2.2)
+
+Committing before release keeps an instance from *signing* off an old state. It did not keep an instance from *answering* from one. In v0.2.2, instances A and B loaded from the same committed state; A then committed a checkpoint adding an adverse record. B had not tried to write, so it was not fenced, and `B.latest()` still returned the size-1 checkpoint. With B as the trusted witness and threshold 1, a presentation of only the first record verified as `complete`. Through A, the same presentation was `incomplete` (missing seq 2). B also served `evidence()` without the equivocation proof A had committed. All of this is reproduced against the frozen v0.2.2 witness in `tests/v0.2.2-stale-lookup.test.ts`. Freshness (`maxCheckpointAgeMs`) bounds how long such an answer verifies, and an independent, up-to-date trusted witness makes the result `unverifiable` or `incomplete`. Neither helps when the stale instance alone meets the threshold.
+
+The fix is a read-side check that uses the same commitment. With a store, an instance serves a lookup only if `store.read(id).commitment` equals the commitment it last committed or restored. If not, or if the read fails or finds nothing, `latest()` returns `undefined` and `evidence()`, `seenCheckpoints()` and gossip throw `WitnessStateConflictError`. The check reads and nothing else: it does not fence, write, change state or log the lookup. The instance's next write still goes through compare-and-swap and is refused, so the save-before-signing and fencing rules are unchanged. Recovery is `Witness.load` (AT-08g-6). The check is only as good as the store's reads. They must be linearizable, and even then another instance can commit between the check and the answer (limitations 10f).
+
 ## Encoding
 
 Signatures are Ed25519 (RFC 8032) over a canonical JSON encoding. For the values this project signs (plain objects, arrays, strings, booleans, null, safe integers), the output matches **RFC 8785 JCS**: keys are sorted by UTF-16 code unit, with ECMAScript string and number serialisation. `canonicalize` rejects anything else (non-integers, NaN, Infinity, integers beyond 2^53, non-plain objects) rather than coercing it. An independent implementation can therefore use any JCS library. Deterministic CBOR (RFC 8949 §4.2) would also work and is more compact, but it would change every signature and add a dependency, so it isn't adopted here. Hex fields are lowercase and length-checked before use, because `Buffer.from(hex)` silently truncates bad input.
@@ -173,6 +179,14 @@ v0.2.0 is tagged in git, and its verifier is frozen in `src/baseline-v0.2.0/` fo
 |---|---|---|
 | VULN-G (reported) | Quorum laundering: answers grouped by `size:head`, so cosignatures on a stale statement counted towards a newer statement with the same size and head, and freshness was taken from the newest body | Quorum counted per exact signed statement (full body digest); only a witness's own cosignature over that body counts, once; freshness judged on the quorum statement |
 | Key/state coupling (reported, P1) | Restart tests restored a witness by re-deriving its key from a seed; no state integrity or identity check | `WitnessSigner` separate from state; signed, versioned, validated state; key-identity match and proof of possession; optional external rollback counter |
+
+## Unreleased changes (after v0.2.2)
+
+v0.2.2 is tagged in git, and its witness is frozen in `src/baseline-v0.2.2/` for `tests/v0.2.2-stale-lookup.test.ts`.
+
+| ID | v0.2.2 behaviour | `master` |
+|---|---|---|
+| VULN-I (reported as possible, confirmed) | An instance overtaken by another instance of the same identity answered lookups from its older state; a newer cosigned checkpoint could be hidden from a verifier that relied on it | Every lookup with a store first checks that the store's current commitment is this instance's; otherwise no answer. Without a store, behaviour is unchanged |
 
 ## v0.2.2 changes
 

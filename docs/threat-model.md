@@ -39,6 +39,7 @@ v0.1 additionally assumed that "no checkpoint seen" meant "no records". That ass
 | Operator / host | Restore an older genuine witness state | External monotonic counter or shared state store (optional) | AT-08e, AT-08f-4 |
 | Cloned or concurrent witness instances (same key, honest code) | Cosign conflicting checkpoints under one identity; persist two rival states | Shared compare-and-swap store on the state commitment; commit before release; fencing (optional, v0.2.2) | AT-08f-1 to -5, -7, -8; VULN-H |
 | Cloned instances with separate counters or stores | As above | **None**: the fork is signed | AT-08f-6 (limitation) |
+| Overtaken instance of a witness (same key, same store, honest code) | Answer lookups from an older state, so a checkpoint the witness already cosigned is hidden from the verifier | Each lookup checks the store's current commitment first; no answer if it differs or the store cannot be read (unreleased fix after v0.2.2; needs linearizable store reads) | AT-08g-1 to -6; VULN-I |
 | Witness key holder bypassing the store | Sign a rival state or a conflicting checkpoint | **None** (assumption 1); evidence exists but is not collected | AT-08f-2 (limitation) |
 | Storage rollback of the state store itself | Make an old state current | **None** | — |
 | Holder | Start over under a new identity | **None** | AT-05 (open) |
