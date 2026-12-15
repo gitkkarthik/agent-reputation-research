@@ -1,6 +1,6 @@
 # agent-reputation-research
 
-A reference baseline and adversarial test suite for **reputation completeness** and **whitewashing** in agent reputation systems. **Version 0.2.1**: an experimental research artifact, not production software. All results come from an in-process simulation.
+A reference baseline and adversarial test suite for **reputation completeness** and **whitewashing** in agent reputation systems. **Version 0.2.2**: an experimental research artifact, not production software. All results come from an in-process simulation.
 
 The question: when an agent (or the business behind it) shows you its reputation evidence, can it hide the bad records? And can it get rid of them by starting again under a new identity?
 
@@ -24,7 +24,7 @@ Design, invariants (I1 to I7) and the hash chain vs Merkle tree trade-off: [`doc
 
 ## Results
 
-| Test | Attack | v0.2.1 |
+| Test | Attack | v0.2.2 |
 |---|---|---|
 | AT-01 | Hide adverse records, or a whole issuer | Detected (`incomplete`) |
 | AT-02 | Drop a sequence number / rewrite an outcome | Detected (`incomplete`) |
@@ -34,6 +34,7 @@ Design, invariants (I1 to I7) and the hash chain vs Merkle tree trade-off: [`doc
 | AT-07 | Different-size equivocation (conflicting histories of different lengths) | Detected, portable proof |
 | AT-08 | Witness restarts empty or rolls back, then cosigns a fork | Detected while one trusted witness kept its state |
 | AT-08a–e | Restore witness with wrong key, corrupted state, old state; private key in state | Rejected (old state only with an external monotonic counter) |
+| AT-08f | Cloned or concurrent instances of one witness cosign conflicting checkpoints | Refused when every instance shares one compare-and-swap state store; **not prevented with separate counters or stores** (limitation) |
 | AT-09 | Quorum laundering: stale cosignatures counted for a newer statement | Detected: quorum counted per exact signed statement |
 | AT-04b | Issuer shows only a clean history to every witness | **Not detected** (limitation) |
 | AT-05 | Abandon the identity and start again | **Not detected**: new identity verifies as complete and clean |
@@ -61,7 +62,15 @@ Independent review reported two vulnerabilities in v0.1.0, and four more were fo
 | VULN-G | Cosignatures on a stale checkpoint counted towards a newer one with the same size and head (quorum laundering) | Quorum per exact signed statement; own cosignature only, once; freshness on the quorum statement |
 | P1 | Witness restore depended on re-deriving its key from a seed; state unvalidated | Keys via `WitnessSigner`, separate from signed, validated state; key-identity and possession checks; optional external rollback counter |
 
-Earlier versions are tagged in git: `v0.1.0`, `v0.2.0`.
+### Fixed in v0.2.2
+
+| | v0.2.1 accepted | v0.2.2 |
+|---|---|---|
+| VULN-H | Two clones of one witness (same key, same restored state) each cosigned one of two conflicting checkpoints; both resulting states, with the same `stateSeq`, passed a shared monotonic counter | Optional shared `WitnessStateStore`: atomic compare-and-swap on a commitment to the exact state, commit before releasing a cosignature, fencing of the losing instance, restore only of the current commitment |
+
+State integrity, rollback protection, concurrent-update protection, witness identity protection and distributed witness consensus are **separate properties**. v0.2.2 adds only concurrent-update protection, and only for instances that share one atomic, durable store. A holder of the witness key can still sign anything, and witnesses do not reach consensus with each other. See [`docs/protocol-design.md`](docs/protocol-design.md#witness-state-forks-commitment-and-atomic-persistence-v022). The repository includes only an in-memory store, which is a simulation.
+
+Earlier versions are tagged in git: `v0.1.0`, `v0.2.0`, `v0.2.1`.
 
 ### Cost (RQ4)
 
@@ -79,10 +88,11 @@ Requires Node.js ≥ 22.18.0 (`.nvmrc`, `engines`, `engine-strict`; `npm test` c
 
 ```sh
 npm ci
-npm test             # 98 passing, 0 failing, 1 todo (AT-05 goal)
+npm test             # 117 passing, 0 failing, 1 todo (AT-05 goal)
 npm run typecheck
 npm run vectors      # regenerate test-vectors/vectors.json (deterministic)
 npm run bench:leakage
+node scripts/mutation-v0.2.2.mjs   # each v0.2.2 safeguard disabled in turn must break a test
 ```
 
 ## Test vectors for independent implementations
@@ -99,14 +109,16 @@ src/
   evidence.ts          records, checkpoints, hash chain, input validation
   issuer.ts            honest issuer (+ signArbitraryCheckpoint to model a malicious one)
   witness.ts           consistency-checked cosigning, equivocation evidence, gossip,
-                       WitnessSigner key interface, signed and validated state, rollback counter
+                       WitnessSigner key interface, signed and validated state, rollback counter,
+                       state commitment and compare-and-swap state store (v0.2.2)
   verifier.ts          policy validation and completeness verification
   world.ts             deterministic simulation harness
   vectors.ts           test-vector format and static witness replay
   baseline-v0.1/       frozen v0.1.0 verifier and witness, for vulnerability reproduction only
   baseline-v0.2.0/     frozen v0.2.0 verifier, for VULN-G reproduction only
-tests/                 research suite, v0.2 and v0.2.1 security suites, before/after suites, vectors
-scripts/               vector generator, leakage benchmark
+  baseline-v0.2.1/     frozen v0.2.1 witness, for VULN-H reproduction only
+tests/                 research suite, v0.2, v0.2.1 and v0.2.2 security suites, before/after suites, vectors
+scripts/               vector generator, leakage benchmark, v0.2.2 mutation check
 docs/                  protocol design, threat model, limitations, test index
 ```
 

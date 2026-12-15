@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.2 (security remediation)
+
+Fixed:
+- VULN-H witness state fork (P0, reported as a possible weakness; confirmed). Two instances restored from the same witness state with the same signing key could each cosign one of two conflicting checkpoints, and both resulting states were accepted. A numeric `MonotonicCounter` cannot tell the forks apart: `advance` accepts an equal value, restore only refuses a lower one, and a clone that is ahead replaces the other lineage. In v0.2.1 a cosignature was also released before any persistence, so no storage check could have withdrawn it. Reproduced against the frozen v0.2.1 witness (`src/baseline-v0.2.1/`).
+- Fix: an optional shared `WitnessStateStore` holding one record `{stateSeq, commitment, state}` per witness identity, changed only by an atomic compare-and-swap on the state commitment (`witnessStateCommitment`, SHA-256 over a domain separator and the canonical state body). With a store, every state change is committed **before** its cosignature is released; a failed or uncertain commit fences the instance (no cosignatures, no lookup answers); restore requires the exact current commitment; a new empty instance is refused for an identity that already has committed state.
+
+Added: AT-08f-1 to AT-08f-8, VULN-H before/after tests (`tests/v0.2.2-security.test.ts`), `InMemoryWitnessStateStore` (a simulation only), `Witness.load`, `WitnessStateConflictError`, `scripts/mutation-v0.2.2.mjs`.
+
+Unchanged: without a `stateStore`, witness behaviour is exactly v0.2.1 (including `MonotonicCounter`, which now is documented as rollback protection only). State format stays version 1. Record, checkpoint and vector formats are unchanged and the v0.2 vectors regenerate byte for byte. No existing test was changed. AT-05 remains unresolved by design.
+
 ## 0.2.1 (security remediation)
 
 Fixed:

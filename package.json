@@ -1,6 +1,6 @@
 {
   "name": "agent-reputation-research",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Reference baseline and adversarial tests for reputation completeness and whitewashing in agent reputation systems",
   "type": "module",
   "license": "Apache-2.0",

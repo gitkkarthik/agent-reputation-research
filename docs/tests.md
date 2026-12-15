@@ -1,6 +1,6 @@
 # Test index
 
-Run with `npm test` (Node ≥ 22.18; `pretest` checks this). The expected result is 98 passing, 0 failing, 1 todo. The todo is AT-05's goal test, which fails by design.
+Run with `npm test` (Node ≥ 22.18; `pretest` checks this). The expected result is 117 passing, 0 failing, 1 todo (118 tests). The todo is AT-05's goal test, which fails by design.
 
 | File | What it covers |
 |---|---|
@@ -8,6 +8,7 @@ Run with `npm test` (Node ≥ 22.18; `pretest` checks this). The expected result
 | `tests/v0.2-security.test.ts` | AT-06, genesis (I2), quorum validation (I4), AT-07 consistency (I3, I5), AT-08 witness restart and rollback, freshness and replay, encoding and input validation. |
 | `tests/vulnerabilities-v0.1.test.ts` | Before/after: each attack is accepted by the frozen v0.1 code and rejected by v0.2 (VULN-A to VULN-F). |
 | `tests/v0.2.1-security.test.ts` | VULN-G before/after against the frozen v0.2.0 verifier; AT-09 to AT-09e quorum per exact statement; AT-08a to AT-08e witness key and state persistence. |
+| `tests/v0.2.2-security.test.ts` | VULN-H witness state fork: the cloned-witness attack against the frozen v0.2.1 witness, the same scenario against v0.2.2, and AT-08f-1 to AT-08f-8. |
 | `tests/vectors.test.ts` | v0.2 vectors (reproducible byte for byte); v0.1 vectors replayed with the frozen verifier; v0.1 vectors under v0.2 with the two expected changes. |
 
 ## Adversarial test IDs
@@ -28,6 +29,15 @@ Run with `npm test` (Node ≥ 22.18; `pretest` checks this). The expected result
 | AT-08c | Private key in exported state | Absent (raw, base64, PKCS#8, JWK forms checked) |
 | AT-08d | Corrupted, tampered, incompatible or internally inconsistent state | Rejected |
 | AT-08e | Restore an older genuine state | Rejected with an external monotonic counter; **accepted without one (documented policy)** |
+| VULN-H | Two clones of one witness (same key, same restored state) given conflicting checkpoints | v0.2.1: both cosign, both states accepted. v0.2.2 with a shared store: the second clone gets no cosignature and is fenced |
+| AT-08f-1 | Cloned state: two instances restored from one snapshot commit conflicting successors (either order; also when the loser's `stateSeq` is higher) | Only the first commits; the other is fenced |
+| AT-08f-2 | Same `stateSeq`, different state (a rival built outside the store) | Commitments differ; compare-and-swap and restore both refuse it |
+| AT-08f-3 | Compare-and-swap on one expected commitment: two direct writers; five witness instances, interleaved (simulated: JavaScript is single-threaded) | Exactly one succeeds |
+| AT-08f-4 | Restore or write back an older snapshot after a newer commitment exists | Rejected |
+| AT-08f-5 | Crash before the write; crash after the write before acknowledgement; torn record (state, `stateSeq` and commitment from different writes) | No cosignature released; store consistent; torn record refused |
+| AT-08f-6 | Separate in-memory counters, or separate stores, per clone | **Fork is signed (documented limitation)** |
+| AT-08f-7 | Recovery from the current commitment with the matching key | Succeeds; fork still rejected, evidence committed; wrong key and fresh start refused |
+| AT-08f-8 | `stateSeq`, `logs`, `seen` or `evidence` changed and re-signed with the real key, commitment not updated (copy or store record); commitment coverage of every field | Rejected |
 | AT-09 | 3 witnesses on stale C1, 1 on fresh C2 (same size/head), quorum 3 | `unverifiable` |
 | AT-09a | Stale quorum + one fresh signature, quorum 2 | `unverifiable` (freshness judged on the quorum statement) |
 | AT-09b | Genuine fresh quorum on one statement | `complete` |
@@ -61,6 +71,23 @@ Each v0.2 fix was switched off in turn and the suite re-run. Every mutation prod
 | *v0.2.1:* state signature not checked | 1 |
 | *v0.2.1:* witness id not compared with signer key | 1 |
 
+### v0.2.2 mutation check
+
+`node scripts/mutation-v0.2.2.mjs` switches each v0.2.2 safeguard off in `src/witness.ts`, runs the whole suite, and restores the file. It exits non-zero if any mutation survives. Results on Node 22.22.0:
+
+| Safeguard disabled | Failing tests | Which tests fail |
+|---|---|---|
+| Store compare-and-swap ignores the expected commitment | 1 | AT-08f-1 (clone with a higher `stateSeq`) |
+| Store accepts an equal or lower sequence number | 1 | AT-08f-4 |
+| Restore skips the commitment-equality check | 3 | AT-08f-2, AT-08f-4, AT-08f-8 (re-signed field edits) |
+| Restore skips the store-record consistency check | 2 | AT-08f-5 (torn record), AT-08f-8 (re-signed field edits) |
+| Commitment leaves out `evidence` | 2 | AT-08f-8 (re-signed field edits), AT-08f-8 (commitment coverage) |
+| Cosignature released even when the commit fails | 6 | VULN-H v0.2.2 scenario, AT-08f-1 (both cases), AT-08f-3, AT-08f-5 (crash before write), AT-08f-5 (crash after write) |
+| Fenced instance still answers lookups | 2 | VULN-H v0.2.2 scenario, AT-08f-5 (crash before write) |
+| New empty instance allowed for an identity with committed state | 1 | AT-08f-7 |
+
+The baseline run (no mutation) has 0 failing tests. The AT-05 goal test is a `todo` and is not counted.
+
 ## Changes to pre-existing tests in v0.2
 
 No assertion was weakened. Setup changed where v0.1 tests had depended on vulnerability A:
@@ -72,3 +99,7 @@ No assertion was weakened. Setup changed where v0.1 tests had depended on vulner
 ## Changes to pre-existing tests in v0.2.1
 
 No assertion changed. The `state` constructor option was removed, so three restores (AT-07 evidence retention; AT-08 persisted restore and old-snapshot rollback) now call `Witness.restore(…, state, signer)` with the same key. The AT-08 `restartWithoutState` helper now passes the witness's signer instead of re-deriving the key from its seed. The v0.2 vectors regenerate byte-identically.
+
+## Changes to pre-existing tests in v0.2.2
+
+None. No existing test file was edited. Without a `stateStore`, the witness behaves exactly as in v0.2.1, and the v0.2 vectors regenerate byte for byte.

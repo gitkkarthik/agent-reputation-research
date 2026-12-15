@@ -1,5 +1,5 @@
 import { randomBytes, type KeyObject } from "node:crypto";
-import { generateKeyPair, isHex, signObject, verifyObject } from "./crypto.ts";
+import { canonicalize, generateKeyPair, isHex, sha256, signObject, verifyObject } from "./crypto.ts";
 import { headFrom, headsFrom, verifyCheckpoint, type Checkpoint, type CheckpointBody } from "./evidence.ts";
 
 export interface Cosignature {
@@ -242,6 +242,86 @@ export function validateWitnessState(state: unknown, expectedWitnessId: string):
   return errors;
 }
 
+// ---------------------------------------------------------------------------
+// State commitment and atomic persistence (v0.2.2).
+// ---------------------------------------------------------------------------
+
+/** Domain separator for state commitments, so a commitment can never be confused with another hash. */
+export const WITNESS_STATE_COMMITMENT_DOMAIN = "agent-reputation-witness-state-commitment:v1:";
+
+/**
+ * Commitment to one exact witness state: SHA-256 over a domain separator and the canonical
+ * state body. The body is every field except the signature: format, version, witnessId,
+ * stateSeq, logs (checkpoints, cosignatures and chains), seen and evidence. Any change to
+ * any of them changes the commitment. The signature is excluded because it is a function
+ * of the body and the key; Ed25519 is deterministic, so it adds nothing to identify a state.
+ */
+export function witnessStateCommitment(state: WitnessState | Omit<WitnessState, "signature">): string {
+  const { signature: _signature, ...body } = state as WitnessState;
+  return sha256(WITNESS_STATE_COMMITMENT_DOMAIN + canonicalize(body));
+}
+
+/** One durable record: the current state of a witness, its sequence number and its commitment, written together. */
+export interface CommittedWitnessState {
+  stateSeq: number;
+  commitment: string;
+  state: WitnessState;
+}
+
+/**
+ * Durable, linearizable store holding one record per witness identity. The single
+ * operation that changes it is a compare-and-swap on the commitment: the record moves from
+ * `expectedCommitment` (null: no record yet) to `next` as ONE atomic write, or nothing
+ * changes and it returns false. Sequence number, commitment and state are never written
+ * separately, so a crash cannot leave them disagreeing.
+ *
+ * Fork protection holds only among witness instances that share ONE such store and only
+ * as far as the store's compare-and-swap is really atomic and durable: a transactional
+ * database row (UPDATE ... WHERE commitment = expected), an etcd/ZooKeeper/Consul
+ * transaction, or a consensus-backed register. Two instances with separate stores are not
+ * protected.
+ */
+export interface WitnessStateStore {
+  read(witnessId: string): CommittedWitnessState | undefined;
+  compareAndSwap(witnessId: string, expectedCommitment: string | null, next: CommittedWitnessState): boolean;
+}
+
+/**
+ * In-memory store that SIMULATES a shared transactional store inside one process. It is
+ * not durable and protects nothing across processes or machines. Atomicity here comes
+ * from JavaScript being single-threaded.
+ */
+export class InMemoryWitnessStateStore implements WitnessStateStore {
+  readonly #records = new Map<string, CommittedWitnessState>();
+
+  read(witnessId: string): CommittedWitnessState | undefined {
+    const r = this.#records.get(witnessId);
+    return r === undefined ? undefined : structuredClone(r);
+  }
+
+  compareAndSwap(witnessId: string, expectedCommitment: string | null, next: CommittedWitnessState): boolean {
+    const current = this.#records.get(witnessId);
+    if ((current?.commitment ?? null) !== expectedCommitment) return false;
+    if (current !== undefined && !(next.stateSeq > current.stateSeq)) return false; // never re-use or lower a sequence number
+    this.#records.set(witnessId, structuredClone(next));
+    return true;
+  }
+}
+
+/**
+ * This witness instance tried to commit a successor to a state that is no longer the
+ * current committed state: another instance with the same identity committed first (a
+ * clone, a concurrent restore), or the outcome of its last write is unknown. The instance
+ * is fenced: it releases no cosignature and answers no lookup until it is restored from
+ * the store.
+ */
+export class WitnessStateConflictError extends WitnessStateError {
+  constructor(message: string) {
+    super(message);
+    this.name = "WitnessStateConflictError";
+  }
+}
+
 export interface WitnessOptions {
   /** Signing key. Defaults to a freshly generated key. */
   signer?: WitnessSigner;
@@ -251,6 +331,12 @@ export interface WitnessOptions {
   maxClockSkewMs?: number;
   /** External monotonic counter. Advanced on export, checked on restore. */
   rollbackGuard?: MonotonicCounter;
+  /**
+   * Shared durable state store (v0.2.2). When set, every state change is committed with a
+   * compare-and-swap BEFORE its result (a cosignature) is released, and restore requires
+   * the exact current committed state.
+   */
+  stateStore?: WitnessStateStore;
 }
 
 /**
@@ -276,6 +362,11 @@ export class Witness {
   private readonly evidenceByKey = new Map<string, EquivocationProof>();
   private stateSeq = 0;
   readonly lookupLog: LookupEvent[] = [];
+  #store: WitnessStateStore | undefined;
+  /** Commitment of the last state this instance committed or restored from (null before the first commit). */
+  #committed: string | null = null;
+  /** Set once a commit fails: this instance may diverge from the committed state. */
+  #fenced: string | undefined;
 
   constructor(name: string, opts: WitnessOptions = {}) {
     const signer = opts.signer ?? (opts.seed !== undefined ? LocalKeySigner.fromSeed(opts.seed) : LocalKeySigner.generate());
@@ -285,6 +376,15 @@ export class Witness {
     this.clock = opts.clock ?? Date.now;
     this.maxClockSkewMs = opts.maxClockSkewMs ?? 5 * 60 * 1000;
     this.rollbackGuard = opts.rollbackGuard;
+    if (opts.stateStore) {
+      // A new witness with a store commits its empty state first. If this identity already
+      // has committed state, starting empty would be a restart without state (AT-08): refuse.
+      if (opts.stateStore.read(this.id) !== undefined) {
+        throw new WitnessStateConflictError("this witness identity already has committed state: use Witness.restore or Witness.load");
+      }
+      this.#store = opts.stateStore;
+      this.#commit();
+    }
   }
 
   get id(): string {
@@ -306,12 +406,37 @@ export class Witness {
     if (opts.rollbackGuard && st.stateSeq < opts.rollbackGuard.read()) {
       throw new WitnessStateError(`rollback: state ${st.stateSeq} is older than the last exported state ${opts.rollbackGuard.read()}`);
     }
-    const w = new Witness(name, { ...opts, signer });
+    let committed: string | null = null;
+    if (opts.stateStore) {
+      const head = opts.stateStore.read(signer.publicKeyHex);
+      if (head === undefined) throw new WitnessStateError("state store has no committed state for this witness");
+      if (!isHex(head.commitment, 32) || head.commitment !== witnessStateCommitment(head.state) || head.stateSeq !== head.state.stateSeq) {
+        throw new WitnessStateError("state store record is inconsistent: its commitment, sequence number and state do not match");
+      }
+      const commitment = witnessStateCommitment(st);
+      if (commitment !== head.commitment) {
+        throw new WitnessStateConflictError(
+          `state is not the current committed state (state ${st.stateSeq} vs committed ${head.stateSeq}): a stale snapshot, a fork or a modified copy`,
+        );
+      }
+      committed = commitment;
+    }
+    const { stateStore: _store, ...rest } = opts;
+    const w = new Witness(name, { ...rest, signer });
     for (const l of st.logs) w.logs.set(l.key, { latest: l.latest, chain: [...l.chain] });
     w.seen.push(...st.seen);
     for (const e of st.evidence) w.evidenceByKey.set(proofKey(e), e);
     w.stateSeq = st.stateSeq;
+    w.#store = opts.stateStore;
+    w.#committed = committed;
     return w;
+  }
+
+  /** Restore from the current committed state in a shared store (the normal recovery path with a store). */
+  static load(name: string, store: WitnessStateStore, signer: WitnessSigner, opts: Omit<WitnessOptions, "signer" | "seed" | "stateStore"> = {}): Witness {
+    const head = store.read(signer.publicKeyHex);
+    if (head === undefined) throw new WitnessStateError("state store has no committed state for this witness");
+    return Witness.restore(name, head.state, signer, { ...opts, stateStore: store });
   }
 
   /**
@@ -320,6 +445,13 @@ export class Witness {
    * persistence point and advances it. Losing this state re-opens AT-08.
    */
   exportState(): WitnessState {
+    this.#assertNotFenced();
+    const state = this.#snapshot();
+    this.rollbackGuard?.advance(this.stateSeq);
+    return state;
+  }
+
+  #snapshot(): WitnessState {
     const body: UnsignedState = structuredClone({
       format: WITNESS_STATE_FORMAT,
       version: WITNESS_STATE_VERSION,
@@ -329,9 +461,36 @@ export class Witness {
       seen: this.seen,
       evidence: this.evidence(),
     }) as UnsignedState;
-    const state = signWitnessState(body, this.#signer);
-    this.rollbackGuard?.advance(this.stateSeq);
-    return state;
+    return signWitnessState(body, this.#signer);
+  }
+
+  #assertNotFenced(): void {
+    if (this.#fenced !== undefined) throw new WitnessStateConflictError(`witness instance is fenced: ${this.#fenced}`);
+  }
+
+  /**
+   * Commit the current state as the successor of the last committed one. No-op without a
+   * store. On any failure the instance is fenced, so whatever it computed in memory (for
+   * example a cosignature on a conflicting checkpoint) is never released.
+   */
+  #commit(): void {
+    const store = this.#store;
+    if (store === undefined) return;
+    this.#assertNotFenced();
+    const state = this.#snapshot();
+    const commitment = witnessStateCommitment(state);
+    let ok: boolean;
+    try {
+      ok = store.compareAndSwap(this.id, this.#committed, { stateSeq: state.stateSeq, commitment, state });
+    } catch (e) {
+      this.#fenced = "the state store failed during a commit, so its outcome is unknown";
+      throw new WitnessStateConflictError(`${this.#fenced}: ${(e as Error)?.message ?? String(e)}`);
+    }
+    if (!ok) {
+      this.#fenced = "another instance committed a different state for this witness identity";
+      throw new WitnessStateConflictError(`fork refused: ${this.#fenced}`);
+    }
+    this.#committed = commitment;
   }
 
   evidence(): EquivocationProof[] {
@@ -374,6 +533,26 @@ export class Witness {
    * on first contact).
    */
   submit(cp: Checkpoint, extensionProof: string[]): Cosignature {
+    this.#assertNotFenced();
+    const before = this.stateSeq;
+    let cosig: Cosignature | undefined;
+    let failure: unknown;
+    let failed = false;
+    try {
+      cosig = this.#apply(cp, extensionProof);
+    } catch (e) {
+      failure = e;
+      failed = true;
+    }
+    // Commit before release: the cosignature leaves this method only after the state that
+    // records it is the committed state. Rejections that changed state (seen, evidence)
+    // are committed too, so evidence is durable.
+    if (this.stateSeq !== before) this.#commit();
+    if (failed) throw failure;
+    return cosig!;
+  }
+
+  #apply(cp: Checkpoint, extensionProof: string[]): Cosignature {
     if (!verifyCheckpoint(cp)) throw new WitnessRejection("malformed checkpoint or bad issuer signature");
     if (cp.body.issuedAt > this.clock() + this.maxClockSkewMs) throw new WitnessRejection("checkpoint is dated in the future");
     if (!Array.isArray(extensionProof) || !extensionProof.every((h) => isHex(h, 32))) {
@@ -417,6 +596,7 @@ export class Witness {
 
   /** Latest checkpoint this witness cosigned for (issuer, subject). Every lookup is logged. */
   latest(issuer: string, subject: string, requester: string): CosignedCheckpoint | undefined {
+    if (this.#fenced !== undefined) return undefined; // a fenced instance may hold uncommitted cosignatures: answer nothing
     this.lookupLog.push({ requester, issuer, subject, at: this.clock() });
     return this.logs.get(keyOf(issuer, subject))?.latest;
   }
@@ -434,10 +614,15 @@ export class Witness {
         if (proof) found.set(proofKey(proof), proof);
       }
     }
+    a.#assertNotFenced();
+    b.#assertNotFenced();
+    const before = [a.stateSeq, b.stateSeq];
     for (const p of found.values()) {
       a.record(p);
       b.record(p);
     }
+    if (a.stateSeq !== before[0]) a.#commit();
+    if (b.stateSeq !== before[1]) b.#commit();
     return [...found.values()];
   }
 }

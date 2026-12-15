@@ -64,7 +64,81 @@ Signing keys and witness state are managed separately.
 - **Proof of possession.** On construction and restore, the signer must sign a random challenge that verifies under the public key it claims. A signer that names the right public key but holds a different private key is rejected.
 - **State.** `exportState()` returns non-secret state `{format, version, witnessId, stateSeq, logs, seen, evidence}` plus the witness's signature over it. It contains no private key material (AT-08c).
 - **Restore.** `Witness.restore(name, state, signer, opts)` fails closed unless: the format and version are supported; `witnessId` equals the signer's public key; the state signature verifies (corruption or tampering); every log entry has a valid issuer checkpoint, this witness's valid cosignature, and a chain that reproduces its head; every `seen` checkpoint is valid; every evidence proof verifies. Content checks run even when the signature is valid.
-- **Rollback policy.** `stateSeq` increases with every change. A witness cannot tell an old genuine copy of its own state from the latest one by itself. If an external durable `MonotonicCounter` is configured, each export advances it, and a restore with a `stateSeq` below the counter is refused (AT-08e). Without one, restoring an older genuine state succeeds, and detection relies on cross-witness consistency (AT-08). `InMemoryMonotonicCounter` only simulates durable storage.
+- **Rollback policy.** `stateSeq` increases with every change. A witness cannot tell an old genuine copy of its own state from the latest one by itself. If an external durable `MonotonicCounter` is configured, each export advances it, and a restore with a `stateSeq` below the counter is refused (AT-08e). Without one, restoring an older genuine state succeeds, and detection relies on cross-witness consistency (AT-08). `InMemoryMonotonicCounter` only simulates durable storage. A counter does not protect against forks (next section).
+
+## Witness state forks: commitment and atomic persistence (v0.2.2)
+
+### Five separate properties
+
+These are different guarantees with different mechanisms. None implies another.
+
+| Property | Question it answers | Mechanism | Holds when | Tests |
+|---|---|---|---|---|
+| 1. State integrity | Is this copy of the state exactly what the witness wrote? | Witness signature over the state body, full content validation, key-identity match; in v0.2.2 also the commitment matched against the store | Always (a copy is checked on restore) | AT-08b, AT-08d, AT-08f-8 |
+| 2. Rollback protection | Is this the *latest* state, not an older genuine one? | `MonotonicCounter` (refuses a lower `stateSeq`) or `WitnessStateStore` (refuses anything but the current commitment) | Counter or store is durable and cannot be rewound | AT-08e, AT-08f-4 |
+| 3. Concurrent-update protection | Can two instances of one witness both extend the same state? | Compare-and-swap on the commitment, commit before release, fencing | All instances share **one** atomic, durable, linearizable store; instances run honest code | AT-08f-1, -2, -3, -5 |
+| 4. Witness identity protection | Is every signature under this key made by the one legitimate lineage? | Key custody (`WitnessSigner`: HSM, KMS, keystore) | Key not stolen (assumption 1). **Not enforced by the store**: a key holder can sign without it | AT-08f-2, AT-08f-6 (limits) |
+| 5. Distributed witness consensus | Do *different* witnesses agree on an issuer's history? | Not implemented. The verifier's quorum per exact statement and pairwise gossip are the only cross-witness mechanisms | — | AT-04, AT-07, AT-08, AT-09 |
+
+v0.2.1 provided 1 and, with a counter, 2. v0.2.2 adds 3 and strengthens 2. Neither provides 4 beyond key custody, or 5.
+
+### Finding (VULN-H)
+
+In v0.2.1, two instances restored from the same state S0 with the same key W, given conflicting checkpoints CA and CB, both cosign: `submit` signs and returns the cosignature with no persistence step at all. Both then export states with the same `stateSeq`. A shared counter accepts both, because `advance` allows an equal value and restore refuses only a lower one. Both states restore. If one clone is ahead, it silently replaces the other lineage, and a strict counter would not help. A verifier that queries clone A sees the adverse history as `complete`; one that queries clone B sees the clean fork as `complete`, under the same witness identity. With separate in-memory counters there is no check at all. A crash after `exportState` advanced the counter but before the caller saved the state leaves the witness unable to restore: it fails closed, but it is stuck. All of this is reproduced against the frozen v0.2.1 witness in `tests/v0.2.2-security.test.ts`.
+
+The core problem was not only the counter. The cosignature, which is the externally visible effect, was released before any state was durable. A storage check added after that point could not have withdrawn it.
+
+### A. State identity
+
+A witness state is identified by `(witnessId, commitment)`. `stateSeq` orders states within one lineage but does not identify one. Two different states can have the same `stateSeq` (AT-08f-2).
+
+### B. State commitment
+
+`commitment = SHA-256("agent-reputation-witness-state-commitment:v1:" || canonicalize(body))`, where `body` is the state without its signature:
+
+- `format`, `version` (state format)
+- `witnessId` (identity)
+- `stateSeq` (sequence)
+- `logs`: per `(issuer, subject)`, the latest cosigned checkpoint, its cosignatures and the full chain of record hashes (checkpoint history)
+- `seen`: every issuer checkpoint received (observed checkpoint history)
+- `evidence`: equivocation proofs
+
+The signature is excluded because it is derived from the body (Ed25519 is deterministic). `lookupLog` is not persisted state and is excluded. The canonical encoding is the same JCS subset used for every signature, so no new dependency is needed. AT-08f-8 checks that changing any field changes the commitment.
+
+### C. Atomicity
+
+`WitnessStateStore` has one record per witness identity: `{stateSeq, commitment, state}`. The only write is `compareAndSwap(witnessId, expectedCommitment, next)`. It replaces the whole record in one atomic step if the current commitment is `expectedCommitment` (`null` means no record yet) and `next.stateSeq` is strictly greater. Otherwise it changes nothing and returns false. Sequence number, commitment and state are never written separately, so no crash can leave them disagreeing.
+
+A witness with a store:
+
+1. **Commits before it releases.** `submit` applies the change in memory, signs the new state, and compare-and-swaps it against the last commitment this instance knows. Only then does it return the cosignature. Rejections that changed state (a `seen` entry, new evidence) are committed too.
+2. **Fences on failure.** If the swap fails (another instance committed first) or the store throws (the outcome is unknown), the instance is fenced. After that it throws on `submit`, `exportState` and `gossip`, and `latest` returns nothing, because its memory may hold a cosignature that was never committed.
+3. **Restores only the current state.** `Witness.restore(…, { stateStore })` requires the state's commitment to equal the store's current commitment. It also checks the store record itself: its commitment must equal the commitment of its state, and its `stateSeq` must equal the state's. `Witness.load(name, store, signer)` restores from the store's current record.
+4. **Refuses a fresh start under a used identity.** `new Witness(…, { stateStore })` commits an empty state with expected commitment `null`, and is refused if the identity already has a record. Restarting empty is the AT-08 attack.
+
+### D. Recovery
+
+| Event | Result |
+|---|---|
+| Process restart | `Witness.load` resumes from the current commitment (AT-08f-7). |
+| Machine restart | Same, if the store is durable. The in-memory store is lost with the process. |
+| Concurrent restoration | Any number of instances may load. The first to commit wins; the rest are fenced on their first write (AT-08f-1, AT-08f-3). |
+| Crash before the store write | Store unchanged; no cosignature released; reload continues from the old state (AT-08f-5). |
+| Crash after the store write, before acknowledgement | No cosignature released; the instance is fenced; reload shows the new state; the issuer's resubmission is answered as a heartbeat (AT-08f-5). |
+| Corrupted or torn store record | Refused on load (AT-08f-5, AT-08f-8). The witness is unavailable until an operator repairs it. This fails closed. |
+| Storage rollback (the store restored from an old backup) | **Not detected.** The old state becomes current. Cross-witness consistency (AT-08) is the only remaining defence. |
+| Signing-key rotation | **Not supported.** A new key is a new witness identity with its own record and empty state. |
+
+### E. Trust assumptions by infrastructure
+
+| Infrastructure | Rollback protection | Fork protection (clones, concurrent instances) |
+|---|---|---|
+| In-memory simulation (`InMemoryMonotonicCounter`, `InMemoryWitnessStateStore`) | Within one process only. This is what the tests use | Within one process, for instances given the same store object. None across processes |
+| Single-machine durable storage (file with fsync, atomic rename and a lock) | Against restarts on that machine, not against restoring the disk or VM | Only for instances on that machine using that lock. A cloned VM has its own copy, so there is **no** protection |
+| Shared transactional storage (one database row, `UPDATE … WHERE commitment = $expected`) | Yes, while the database itself is not rolled back | Yes, for every instance using that database. This is the minimum for the guarantee |
+| Distributed consensus-backed storage (etcd, ZooKeeper, Raft or Paxos register) | Yes, tolerating minority node failure | Yes, with the same guarantee as the shared store and higher availability. This is still one register per witness, **not** consensus between witnesses (property 5) |
+
+Only the in-memory implementation exists in this repository. The interface is deliberately small enough to map onto the shared or consensus-backed rows of the table.
 
 ## Encoding
 
@@ -99,3 +173,11 @@ v0.2.0 is tagged in git, and its verifier is frozen in `src/baseline-v0.2.0/` fo
 |---|---|---|
 | VULN-G (reported) | Quorum laundering: answers grouped by `size:head`, so cosignatures on a stale statement counted towards a newer statement with the same size and head, and freshness was taken from the newest body | Quorum counted per exact signed statement (full body digest); only a witness's own cosignature over that body counts, once; freshness judged on the quorum statement |
 | Key/state coupling (reported, P1) | Restart tests restored a witness by re-deriving its key from a seed; no state integrity or identity check | `WitnessSigner` separate from state; signed, versioned, validated state; key-identity match and proof of possession; optional external rollback counter |
+
+## v0.2.2 changes
+
+v0.2.1 is tagged in git, and its witness is frozen in `src/baseline-v0.2.1/` for `tests/v0.2.2-security.test.ts`.
+
+| ID | v0.2.1 behaviour | v0.2.2 |
+|---|---|---|
+| VULN-H (reported as possible, confirmed) | Cloned witness instances with one key each cosigned a different conflicting checkpoint; equal-`stateSeq` rival states both accepted by a shared counter; a clone ahead replaced the other lineage; cosignature released before persistence | Optional shared `WitnessStateStore`: compare-and-swap on the state commitment, one atomic record, commit before release, fencing, exact-commitment restore, no fresh start under a used identity. Without a store, behaviour is unchanged |
