@@ -506,8 +506,9 @@ export class Witness {
         );
       }
       committed = commitment;
-      // Bring the counter up to the state being restored before it can answer anything, so a
-      // counter that lagged (an advance failed after a store write) cannot leave a rollback window.
+      // Bring the counter up to the state being restored before it can answer anything. This closes
+      // the F-11 window only if nobody rewound the store BEFORE this load; it does not make the
+      // counter a reliable rollback detector (see #commit and docs/limitations.md 10d c).
       opts.rollbackGuard?.advance(st.stateSeq);
     }
     const { stateStore: _store, ...rest } = opts;
@@ -589,8 +590,17 @@ export class Witness {
 
   /**
    * Commit the current state as the successor of the last committed one. No-op without a
-   * store. On any failure the instance is fenced, so whatever it computed in memory (for
-   * example a cosignature on a conflicting checkpoint) is never released.
+   * store. On any failure the instance is fenced, so this instance never RETURNS what it computed
+   * (for example a cosignature on a conflicting checkpoint). Note that the store write itself
+   * persists the state, cosignatures included: anyone who can read the store sees them, whether or
+   * not this method returns.
+   *
+   * KNOWN DEFECT (review finding F-11, open): with a rollback counter, the store is written BEFORE
+   * the counter advances. If the advance fails, or the store write's acknowledgement is lost, the
+   * store holds a readable cosignature in a state the counter does not cover. Rewinding the store
+   * then passes the counter check, and this witness can be made to cosign a conflicting checkpoint.
+   * The counter therefore does not reliably detect store rollback. A fix (a commitment anchor
+   * advanced before the store write) is on branch fix/rollback-anchor, pending independent review.
    */
   #commit(): void {
     const store = this.#store;
@@ -598,8 +608,9 @@ export class Witness {
     this.#assertNotFenced();
     const guard = this.rollbackGuard;
     if (guard !== undefined) {
-      // Store rollback (limitation 10d c): with a counter outside the store's trust domain, a
-      // state older than the last committed one cannot be extended, even if the store holds it.
+      // Intended check against store rollback (limitation 10d c): refuse to extend a state older than
+      // the counter. It only works if the counter was advanced past the rewound state, which F-11
+      // shows is not guaranteed (see the comment on this method).
       let floor: number;
       try {
         floor = guard.read();
@@ -628,9 +639,11 @@ export class Witness {
     this.#committed = commitment;
     this.#committedSeq = state.stateSeq;
     if (guard !== undefined) {
-      // Advance the counter BEFORE the result is released. If this fails, the store already holds
-      // the new state, but no cosignature leaves, so a rollback to the previous state loses nothing
-      // released; the instance is fenced and must be reloaded.
+      // The counter advances only AFTER the store write: this is the F-11 window. If the advance
+      // fails, this call throws and the instance is fenced, so this instance returns nothing. But the
+      // store already holds the new state and its cosignature, readable by anyone with store access,
+      // while the counter still names the previous state. A rewind to that state then passes the
+      // counter and allows a fork (reproduced on branch review/counter-window). This is NOT safe.
       try {
         guard.advance(state.stateSeq);
       } catch (e) {

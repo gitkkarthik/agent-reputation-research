@@ -75,12 +75,12 @@ These are different guarantees with different mechanisms. None implies another.
 | Property | Question it answers | Mechanism | Holds when | Tests |
 |---|---|---|---|---|
 | 1. State integrity | Is this copy of the state exactly what the witness wrote? | Witness signature over the state body, full content validation, key-identity match; in v0.2.2 also the commitment matched against the store | Always (a copy is checked on restore) | AT-08b, AT-08d, AT-08f-8 |
-| 2. Rollback protection | Is this the *latest* state, not an older genuine one? | `MonotonicCounter` (refuses a lower `stateSeq`) or `WitnessStateStore` (refuses anything but the current commitment) | Counter or store is durable and cannot be rewound | AT-08e, AT-08f-4 |
+| 2. Rollback protection | Is this the *latest* state, not an older genuine one? | Without a store: `MonotonicCounter`, advanced on export and checked on restore (refuses a lower `stateSeq`). With a store: the store refuses any snapshot other than its own current record. A counter configured with the store was added to detect a rewound store, but it is **defective (F-11)** | Without a store: the counter is durable and cannot be rewound. With a store: an old *snapshot* is refused while the store itself is intact. A rewound *store* is **not** reliably detected, with or without the counter | AT-08e, AT-08f-4. No test establishes store-rollback detection: the counter tests in `review-fixes.test.ts` miss the F-11 window |
 | 3. Concurrent-update protection | Can two instances of one witness both extend the same state? | Compare-and-swap on the commitment, commit before release, fencing | All instances share **one** atomic, durable, linearizable store; instances run honest code | AT-08f-1, -2, -3, -5 |
 | 4. Witness identity protection | Is every signature under this key made by the one legitimate lineage? | Key custody (`WitnessSigner`: HSM, KMS, keystore) | Key not stolen (assumption 1). **Not enforced by the store**: a key holder can sign without it | AT-08f-2, AT-08f-6 (limits) |
 | 5. Distributed witness consensus | Do *different* witnesses agree on an issuer's history? | Not implemented. The verifier's quorum per exact statement and pairwise gossip are the only cross-witness mechanisms | — | AT-04, AT-07, AT-08, AT-09 |
 
-v0.2.1 provided 1 and, with a counter, 2. v0.2.2 adds 3 and strengthens 2. Neither provides 4 beyond key custody, or 5.
+v0.2.1 provided 1 and, with a counter, 2 for exported snapshots. v0.2.2 adds 3, and with a store refuses old snapshots, but it does not detect a rewound store. None provides 4 beyond key custody, or 5.
 
 ### Finding (VULN-H)
 
@@ -111,7 +111,7 @@ The signature is excluded because it is derived from the body (Ed25519 is determ
 
 A witness with a store:
 
-1. **Commits before it releases.** `submit` applies the change in memory, signs the new state, and compare-and-swaps it against the last commitment this instance knows. Only then does it return the cosignature. Rejections that changed state (a `seen` entry, new evidence) are committed too.
+1. **Commits before it releases.** `submit` applies the change in memory, signs the new state, and compare-and-swaps it against the last commitment this instance knows. Only then does it return the cosignature. Rejections that changed state (a `seen` entry, new evidence) are committed too. "Release" means returning from `submit`. The committed state contains the cosignature, so anyone who can read the store has it from the moment of the write, even if `submit` then fails.
 2. **Fences on failure.** If the swap fails (another instance committed first) or the store throws (the outcome is unknown), the instance is fenced. After that it throws on `submit`, `exportState`, `gossip`, `evidence` and `seenCheckpoints`, and `latest` returns nothing, because its memory may hold a cosignature, a `seen` entry or evidence that was never committed. (`evidence` and `seenCheckpoints` gained this check after review finding F-1: after a crash *before* the write the store still matches the instance, so the stale-lookup check alone did not refuse them.)
 3. **Restores only the current state.** `Witness.restore(…, { stateStore })` requires the state's commitment to equal the store's current commitment. It also checks the store record itself: its commitment must equal the commitment of its state, and its `stateSeq` must equal the state's. `Witness.load(name, store, signer)` restores from the store's current record.
 4. **Refuses a fresh start under a used identity.** `new Witness(…, { stateStore })` commits an empty state with expected commitment `null`, and is refused if the identity already has a record. Restarting empty is the AT-08 attack.
@@ -124,21 +124,21 @@ A witness with a store:
 | Machine restart | Same, if the store is durable. The in-memory store is lost with the process. |
 | Concurrent restoration | Any number of instances may load. The first to commit wins; the rest are fenced on their first write (AT-08f-1, AT-08f-3). |
 | Crash before the store write | Store unchanged; no cosignature released; reload continues from the old state (AT-08f-5). |
-| Crash after the store write, before acknowledgement | No cosignature released; the instance is fenced; reload shows the new state; the issuer's resubmission is answered as a heartbeat (AT-08f-5). |
+| Crash after the store write, before acknowledgement | `submit` returns no cosignature; the instance is fenced; reload shows the new state; the issuer's resubmission is answered as a heartbeat (AT-08f-5). The cosignature is already readable in the store. **With the rollback counter this is the F-11 window**: the counter has not advanced, so a rewind is not detected. |
 | Corrupted or torn store record | Refused on load (AT-08f-5, AT-08f-8). The witness is unavailable until an operator repairs it. This fails closed. |
-| Storage rollback (the store restored from an old backup) | **Not reliably detected.** With the unreleased counter configured with the store, every commit advances the counter after the store write, and commits, lookups and loads below it are refused. But the counter advances *after* the store write, which leaves a failure window (F-11) in which a rewind is not detected and a fork can be signed. **Without a counter: not detected**, and cross-witness consistency (AT-08) is the only remaining defence. Fix pending on branch `fix/rollback-anchor`. |
+| Storage rollback (the store restored from an old backup, or rewritten by someone with store access) | **Not detected.** Without a counter, the old state simply becomes current. With the counter configured with the store, rewinds below the counter are refused, but a failed counter advance or a lost store acknowledgement leaves the window F-11, in which a rewind passes and a fork can be signed. So the counter is **not** a reliable defence. Cross-witness consistency (AT-08) is the only defence. A fix is on branch `fix/rollback-anchor`, pending independent review. |
 | Signing-key rotation | **Not supported.** A new key is a new witness identity with its own record and empty state. |
 
 ### E. Trust assumptions by infrastructure
 
-| Infrastructure | Rollback protection | Fork protection (clones, concurrent instances) |
+| Infrastructure | Rollback protection (old snapshot / rewound store) | Fork protection (clones, concurrent instances) |
 |---|---|---|
-| In-memory simulation (`InMemoryMonotonicCounter`, `InMemoryWitnessStateStore`) | Within one process only. This is what the tests use | Within one process, for instances given the same store object. None across processes |
-| Single-machine durable storage (file with fsync, atomic rename and a lock) | Against restarts on that machine, not against restoring the disk or VM | Only for instances on that machine using that lock. A cloned VM has its own copy, so there is **no** protection |
-| Shared transactional storage (one database row, `UPDATE … WHERE commitment = $expected`) | Yes, while the database itself is not rolled back | Yes, for every instance using that database. This is the minimum for the guarantee |
-| Distributed consensus-backed storage (etcd, ZooKeeper, Raft or Paxos register) | Yes, tolerating minority node failure | Yes, with the same guarantee as the shared store and higher availability. This is still one register per witness, **not** consensus between witnesses (property 5) |
+| In-memory simulation (`InMemoryMonotonicCounter`, `InMemoryWitnessStateStore`) | Simulated within one process only; it establishes **nothing** about real deployments. This is what the tests use | Within one process, for instances given the same store object. None across processes |
+| Single-machine durable storage (file with fsync, atomic rename and a lock) | Old snapshot: refused across restarts on that machine. Rewound store (disk or VM restored): **not detected** | Only for instances on that machine using that lock. A cloned VM has its own copy, so there is **no** protection |
+| Shared transactional storage (one database row, `UPDATE … WHERE commitment = $expected`) | Old snapshot: refused. Rewound store (database restored from backup, or a row rewritten by someone with database access): **not detected**, and the counter does not close this (F-11) | Yes, for every instance using that database, while the database itself is not rolled back. This is the minimum for the guarantee |
+| Distributed consensus-backed storage (etcd, ZooKeeper, Raft or Paxos register) | Old snapshot: refused, tolerating minority node failure. Rewound register (the cluster restored from backup, or rewritten by an operator or anyone with write access): **not detected** | Yes, with the same guarantee as the shared store and higher availability, while the register is not rewound. This is still one register per witness, **not** consensus between witnesses (property 5) |
 
-Only the in-memory implementation exists in this repository. The interface is deliberately small enough to map onto the shared or consensus-backed rows of the table.
+Only the in-memory implementation exists in this repository. The interface is deliberately small enough to map onto the shared or consensus-backed rows of the table. None of these rows has been implemented or tested here. The table states what each infrastructure could provide under the store contract; it is not a demonstrated result.
 
 ### Stale lookups (VULN-I, unreleased fix after v0.2.2)
 
