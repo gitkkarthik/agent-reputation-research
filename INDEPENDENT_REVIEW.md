@@ -1,13 +1,13 @@
 # Independent review package: agent-reputation-research
 
-**Status of this document.** Prepared for an independent reviewer. It is a self-review by the same AI agent that wrote the v0.2.1, v0.2.2 and VULN-I code, so it is **not** independent. No independent review has happened yet. This is a research artifact. It is not a production protocol and not a complete reputation system.
+**Status of this document.** Prepared for an independent reviewer. It is a self-review by the same AI agent that wrote the v0.2.1, v0.2.2, VULN-I, F-1 and F-9 code, so it is **not** independent. No independent review has happened yet, and nothing here is a review result, an endorsement or a certification. This is a research artifact. It is not a production protocol and not a complete reputation system.
 
 | | |
 |---|---|
-| Revision under review | The `master` commit that adds this file (its parent is `76b108334bbeeb4f0c110d85e7f82559f3cadb29`). Check its CI run on GitHub Actions |
+| Revision under review | The `master` commit that adds the F-9 fix, these corrections and the two new probes (its parent is `033bbc683e67956cc98ed1c201fff84f26d44f90`). Check its CI run on GitHub Actions |
 | Last tagged release | `v0.2.2` → `9098e4ce656e65564b07719ccaaf6c51a69acbee` (annotated tag) |
-| Unreleased on `master` | The VULN-I stale-lookup fix, plus the fix for review-preparation finding F-1 and the documentation corrections F-2 to F-7. `package.json` still says 0.2.2 |
-| Previous CI evidence | Run 49570114449 on `76b1083`: success on Node 22.18.0 and 22.x |
+| Unreleased on `master` | The VULN-I stale-lookup fix, the fixes for review findings F-1 and F-9, and the documentation corrections F-2 to F-7. `package.json` still says 0.2.2 |
+| CI evidence | Run 49601280882 on `033bbc6` (before the F-9 fix): success on Node 22.18.0 and 22.x. CI runs `npm ci`, typecheck and `npm test` only: no vectors diff, benchmark, mutation script or probes. For the F-9 fix, see the CI run of the commit that adds it |
 
 ## 1. Research objective
 
@@ -49,6 +49,29 @@ Signatures are Ed25519 over a JCS (RFC 8785) subset of canonical JSON (`src/cryp
 
 The policy's `now` and its trusted-witness list are inputs the verifier trusts.
 
+**Finding F-9 (section 8)** broke the storage-attacker line above in v0.2.2: a storage attacker who could also submit one checkpoint could forge a witness-signed state. It is fixed (not yet tagged) by exact field sets. A storage attacker can still install an older *genuine* state (10d c).
+
+## 3a. Properties claimed and not claimed
+
+**Claimed, only within the trust policy and the assumptions above, and shown only in this single-process simulation:**
+- **Completeness as of the reference checkpoint.** `complete` means every record 1..n of the reference checkpoint is present for each accepted issuer. The reference is the largest checkpoint cosigned by at least `threshold` trusted witnesses on the exact same statement.
+- **Freshness.** The reference is at most `maxCheckpointAgeMs` old and not dated beyond the allowed skew. Otherwise the result is `unverifiable`.
+- **Fail closed.** A newer checkpoint that lacks a quorum, an equivocation proof, a missing genesis checkpoint or an invalid policy never yields `complete` (I1, I4).
+- **Issuer equivocation is detectable.** Same-size and different-size conflicts that a witness or the verifier sees produce portable proofs.
+- **Fork protection for instances of one witness identity.** This holds only with one shared store that is atomic, durable and linearizable and is not rolled back (10d). Lookups are refused from an instance that is not current (10f).
+
+**Not claimed:**
+- **Consistency across witnesses.** Each witness answers from its own store at its own moment. The verifier does not get one consistent snapshot.
+- **Up to date when received.** An answer is current as of the store read, not when the verifier receives it.
+- **Events never logged or never shown to a witness.** These are not covered (AT-04b).
+- **Identity continuity.** A new identifier gets a clean, `complete` history (AT-05).
+- **Lookup privacy.** Witnesses learn requester and subject, and the verifier learns the exact record count (RQ3).
+- **Silence is not a signal.** An unavailable, fenced or stale witness gives no answer and is treated as absent. A reference held by the remaining quorum is still used.
+- **Persisted witness state cannot be rolled back by a party who can write it.** It can install any genuine state it has a copy of. Forgery from a cosignature (F-9) is fixed.
+- **Signature domain separation by type tag.** Separation relies on disjoint field sets (F-8, limitation 10g).
+- **Behaviour of any real store, network, key store or multi-process deployment.**
+- **Performance.** The timings are single-machine measurements, not a cost model.
+
 ## 4. Reproduction
 
 **Environment:** Node.js ≥ 22.18.0 (`.nvmrc` pins 22.18.0; `engine-strict`; `npm test` checks the version first). npm 10 or later. Dependencies are `typescript` and `@types/node`, both dev-only. There is no build step: Node strips the TypeScript types at run time.
@@ -59,16 +82,34 @@ cd agent-reputation-research
 git log -1 --format=%H             # record the exact commit you review
 npm ci
 npm run typecheck
-npm test                          # expect: 129 tests, 128 pass, 0 fail, 1 todo (AT-05 goal test)
+npm test                          # expect: 135 tests, 134 pass, 0 fail, 1 todo (AT-05 goal test)
 npm run vectors && git diff --exit-code test-vectors   # vectors regenerate byte for byte
 npm run bench:leakage             # NOTE: rewrites the tracked file experiments/results/baseline.json (timings vary)
-node scripts/mutation-v0.2.2.mjs  # 13 safeguards disabled one at a time; exits non-zero if any survives
+node scripts/mutation-v0.2.2.mjs  # 15 safeguards disabled one at a time; exits non-zero if any survives
 node review/probe-fenced-reads.ts # probe for finding F-1 below; after the fix every read is refused
+node review/probe-f8-state-forgery.ts  # finding F-9: after the fix the witness refuses to cosign the crafted body
+node review/probe-lookup-aliasing.ts   # finding F-10: lookups return internal objects
 ```
+
+Run `bench:leakage` in a throwaway clone, or run `git checkout -- experiments/results/baseline.json` afterwards.
 
 **Observed by the author on Node 22.22.0, npm 11.6.2, macOS:**
 - At `76b1083`, in a fresh clone, before the F-1 fix: all six commands exited 0; 127 passed, 0 failed, 1 todo; `test-vectors/` unchanged; all 12 mutations caught.
 - With the F-1 fix and this file: 128 passed, 0 failed, 1 todo; `test-vectors/` unchanged; all 13 mutations caught.
+- At `033bbc6`, re-run on 2026-12-16 in a fresh clone from GitHub, Node 22.22.0, npm 11.6.2, macOS arm64:
+  - All six commands exited 0: 129 tests, 128 passed, 0 failed, 1 todo (AT-05), 32 suites.
+  - `npm ci` reported 0 vulnerabilities.
+  - `test-vectors/` unchanged (13 vectors), and every mutation broke at least one test.
+  - The benchmark changed only `node` and `msPerVerify` in the tracked file: 2.70 / 12.50 / 108.41 ms against the committed 6.04 / 28.33 / 166.8 ms ("v22.23.5", untraceable). Every leakage field was identical. The file was restored afterwards.
+  - The three probes exited 0 with the outputs described in section 8.
+- With the F-9 fix (working tree, same machine; no clean-clone run and no CI run yet), each command exited 0:
+  - typecheck clean;
+  - `npm test`: 135 tests, 134 passed, 0 failed, 1 todo;
+  - `test-vectors/` unchanged;
+  - mutation check: all 15 mutations caught, and the 13 existing ones break the same number of tests as before;
+  - all three probes.
+  - The F-9 probe run against `033bbc6`'s `witness.ts` still shows the forgery being accepted.
+  - States exported by the frozen v0.2.1 and v0.2.2 witnesses, and a v0.2.2 store record, restore and load under the fix (one-off script, not part of the suite).
 - The Node 20.20.0 version guard refuses to run `npm test` (exit 1).
 
 The 22.18.0 result comes from CI only. It was not run locally.
@@ -83,6 +124,7 @@ Each finding has a frozen copy of the vulnerable code, and a test that runs the 
 | **VULN-G** quorum laundering | Answers grouped by `size:head`, so cosignatures on a stale statement counted towards a newer one, and freshness was taken from the newest body | `src/baseline-v0.2.0/verifier.ts` | `tests/v0.2.1-security.test.ts` (VULN-G, AT-09 to AT-09e) | `verifier.ts`, `verifyPresentation` steps 1 and 3–4: views keyed by `statementDigest` (SHA-256 of the full canonical body); only the witness's own cosignature counts, verified over that body, held in a `Set` so it counts once; freshness is taken from `ref.issuedAt` of the statement with the quorum |
 | **VULN-H** witness state fork | Two clones of one witness each cosigned one of two conflicting checkpoints, and both states were accepted. A cosignature was released before any persistence | `src/baseline-v0.2.1/witness.ts` | `tests/v0.2.2-security.test.ts` (6 frozen tests, AT-08f-1 to -8) | `witness.ts`: `witnessStateCommitment`, the `WitnessStateStore.compareAndSwap` contract, `submit` → `#apply` → `#commit` before return, fencing, `restore` that requires the current commitment and a consistent record, `Witness.load`, and a constructor that refuses an identity that already has state |
 | **VULN-I** stale lookups (unreleased) | An instance overtaken by another instance of the same identity answered `latest()` and `evidence()` from older state. A presentation hiding a record the witness had already cosigned verified as `complete` (threshold 1) | `src/baseline-v0.2.2/witness.ts` | `tests/v0.2.2-stale-lookup.test.ts` (4 frozen tests, AT-08g-1 to -6) | `witness.ts` `#isCurrent` / `#assertCurrent`: with a store, `latest()` returns `undefined`, and `evidence()`, `seenCheckpoints()` and `gossip` throw, unless the store's current commitment equals the instance's. The check is read-only |
+| **F-9** forged witness state (unreleased, review finding) | A size-0 checkpoint whose body also carried every state field was cosigned, and the cosignature was a valid signature on a forged, empty witness state. It restored past the rollback counter, or loaded from a store its attacker could write, and erased history | `src/baseline-v0.2.2/witness.ts` | `tests/v0.2.2-state-forgery.test.ts` (2 frozen tests, 4 after) | `witness.ts` `#apply` cosigns only a body with exactly the five checkpoint fields; `validateWitnessState` requires exactly the eight state fields. The sets are disjoint |
 
 **Mutation evidence.** `scripts/mutation-v0.2.2.mjs` covers the VULN-H, VULN-I and F-1 safeguards, and every mutation breaks at least one test (table in `docs/tests.md`). The v0.2 and v0.2.1 mutation tables in `docs/tests.md` were produced by hand during development, and no script in the repository reproduces them. The VULN-G checks have no automated mutation coverage.
 
@@ -105,6 +147,7 @@ Full table: `docs/tests.md`. "Accepted" in this table means the attack succeeds;
 | AT-08f-1–8 | Cloned or concurrent instances, same `stateSeq`, CAS race, stale snapshot, crashes, separate stores, recovery, re-signed field edits | Refused with one shared store; **fork signed with separate stores (AT-08f-6)** | `v0.2.2-security.test.ts` |
 | AT-08g-1–6 | Lookups from an overtaken instance, conflicting evidence, newer checkpoint, store changes, read failure, reload | No answer / refused; correct after reload | `v0.2.2-stale-lookup.test.ts` |
 | F-1 | Reads from an instance fenced after a crash before the store write | All refused | `v0.2.2-stale-lookup.test.ts` |
+| F-9 | A cosignature on a crafted checkpoint used as a forged witness-state signature (no store, and a store the attacker writes) | v0.2.2: accepted. Fixed: the witness refuses to cosign, and a state with extra or missing fields is refused | `v0.2.2-state-forgery.test.ts` |
 | AT-09–09e | Quorum laundering variants; transplanted cosignatures; one witness counted twice | `unverifiable` / not counted / policy rejected | `v0.2.1-security.test.ts` |
 | Genesis, quorum policy, freshness, encoding | I2, I4, clock skew, JCS, input validation | Fail closed | `v0.2-security.test.ts` |
 | RQ3 | Metadata leakage | Measured: witnesses learn requester and subject; verifier learns exact record count | `adversarial.test.ts`, `bench:leakage` |
@@ -143,7 +186,9 @@ Full table: `docs/tests.md`. "Accepted" in this table means the attack succeeds;
 
 ## 8. Findings from preparing this package
 
-F-1 to F-7 were fixed in the same commit that adds this file, after the project owner approved it. F-8 is left open as a reviewer question. The summaries describe what was found at `76b1083`.
+F-1 to F-7 were fixed in `033bbc6`, after the project owner approved it. The summaries of F-1 to F-7 describe what was found at `76b1083`.
+
+F-8 was first recorded as "no issue found". That was wrong. F-9 shows that the missing separation was exploitable. F-9 and F-10 were found at `033bbc6`. **F-9 was fixed** after the project owner approved it. **F-10 is open**: no fix has been approved.
 
 | ID | Class | Severity | Summary | Evidence | Status |
 |---|---|---|---|---|---|
@@ -154,13 +199,15 @@ F-1 to F-7 were fixed in the same commit that adds this file, after the project 
 | F-5 | Documentation inconsistency | Info | `docs/threat-model.md` header says "(v0.2.2)" but contains the unreleased VULN-I row. The other two docs were relabelled | Inspection | Fixed |
 | F-6 | Reproducibility | Low | `npm run bench:leakage` overwrites the tracked `experiments/results/baseline.json`. Its committed Node version (`v22.23.5`, from the first commit) cannot be traced to any recorded environment. Leakage fields reproduce exactly; timings do not | Executed: clean clone, `git diff` after the bench | Documented in README; the script still overwrites the file |
 | F-7 | Reproducibility | Info | The v0.2 and v0.2.1 mutation tables in `docs/tests.md` have no script that reproduces them | Inspection: `scripts/` | Documented in `docs/tests.md` |
-| F-8 | Hardening note, no issue found | Info | No domain separation tags in signatures. The issuer key signs both records and checkpoints, and the witness key signs both checkpoint bodies and state bodies, as plain canonical JSON. The object shapes are disjoint under the well-formedness checks, so no cross-type confusion was found. The well-formedness checks do not reject extra fields | Inspection: `src/crypto.ts` `signObject`, `src/evidence.ts` `wellFormed*` | Open (question 2) |
+| F-8 | Design weakness (root cause of F-9) | See F-9 | Signatures carry no domain separation tags. The issuer key signs both records and checkpoints, and the witness key signs checkpoint bodies (cosignatures), state bodies and a possession challenge, all as plain canonical JSON. Well-formedness checks do not reject extra fields. The original entry said the shapes were disjoint, so there was no confusion. That is **wrong**: a checkpoint body may carry every state field (F-9). Other directions, by inspection: a state signature cannot act as a cosignature, because the witness builds its own state body, which has no checkpoint fields. The issuer signing both records and checkpoints gives no third party a lever, because only the issuer chooses what it signs | Inspection: `src/crypto.ts` `signObject`, `src/evidence.ts` `wellFormed*`, `src/witness.ts` `accept`, `validateWitnessState` | Mitigated by the F-9 fix through disjoint field sets. No type tags: tags would change every signature and the vectors. See limitation 10g |
+| F-9 | **Confirmed defect: forged witness state** | Medium | Any issuer key, even a brand-new one, can submit a size-0 checkpoint whose body also contains `format`, `version`, `witnessId`, `stateSeq`, `logs: []`, `seen: []` and `evidence: []`. The witness has no issuer allowlist, and a first checkpoint of size 0 needs no record hashes, so the witness cosigns the body as given. That body plus the cosignature is a `WitnessState` that `validateWitnessState` accepts. **Without a store (the v0.2.1 mode with a rollback counter):** `Witness.restore` accepts the forged state, and a high `stateSeq` passes the counter. The restored witness has forgotten the subject's history and its evidence. It then cosigns a rewritten history that the original witness refused as equivocation. **With a store:** a forged snapshot passed to `restore` is refused, because its commitment does not match. But a party who can write the store record can compute the unkeyed commitment, and `Witness.load` accepts it, here with a plausible `stateSeq` of current+1. In store mode this extends the documented store-rollback limitation (10d c): no old genuine copy is needed, and the content is chosen freely. A raw write of an *edited* genuine state is still refused. Preconditions: the attacker can write persisted state (the storage attacker of the threat model) and can submit one checkpoint. Severity rationale: it defeats a stated mitigation (the witness-signed state and the AT-08e counter) for an in-scope adversary, and the result is fork acceptance. It needs storage write access, it was shown only in simulation, and keys are not exposed. Expected: forged state refused. Actual: accepted. Affected code: `crypto.ts` `signObject`/`verifyObject`; `evidence.ts` `wellFormedCheckpoint`; `witness.ts` `accept`, `validateWitnessState`, `restore`, `load` | Executed: `node review/probe-f8-state-forgery.ts`. Before the fix no test or mutation detected it: AT-08d tampers only with genuine states | **Fixed**, in `witness.ts` only. A witness cosigns only a body with exactly the five checkpoint fields (`WitnessRejection`, no state change). `validateWitnessState` requires exactly the eight state fields. Each layer is tested and mutated separately in `tests/v0.2.2-state-forgery.test.ts`, which also reproduces the attack against the frozen v0.2.2 witness. Not changed: the unkeyed commitment, so a store writer can still install an older genuine state (10d c) |
+| F-10 | Confirmed defect: lookups return internal objects | Low (availability) | `latest()` returns the witness's own `CosignedCheckpoint` object, and `evidence()`/`seenCheckpoints()` return its own proof and checkpoint objects. An in-process caller that changes the answer, for example by emptying `cosignatures`, changes the witness's memory. The next commit stores the change, because CAS does not validate content. `Witness.load` then refuses the state ("lacks this witness's valid cosignature"), and a new empty instance is refused too. The identity cannot be recovered without manual repair. No false acceptance was shown, and the verifier does not mutate answers. Across a network boundary serialization would remove the aliasing (inferred, not tested) | Executed: `node review/probe-lookup-aliasing.ts`. Not detected by any existing test | **Open, not fixed** |
 
 ## 9. Questions for the reviewer
 
 1. Does the hash-chain extension proof (record hashes from the witness's last size to the new size, recomputed from the witness's stored head) give the claimed append-only consistency, including first contact and the different-size equivocation proof?
 2. Are the checkpoint signature and witness cosignature validation rules sufficient? In particular:
-   - there are no domain separation tags (F-8);
+   - there are no domain separation tags (F-8). F-9 showed this was exploitable, and the fix separates witness-signed messages by disjoint exact field sets instead of tags. Is that sufficient? Could a future witness-signed message type break the disjointness? Should tags, a separate state-signing key or a keyed commitment replace it?
    - extra fields are allowed in signed bodies;
    - the verifier trusts the `id` that each policy witness object reports.
 3. Does grouping quorum by exact statement (the digest of the full canonical body) prevent quorum laundering in every relevant case? Consider heartbeats with equal size and head but different `issuedAt`, ties, and the minority-newer rule, which looks only at larger *size*.
@@ -171,3 +218,19 @@ F-1 to F-7 were fixed in the same commit that adds this file, after the project 
 8. Are failure states classified consistently between `incomplete` (holder at fault, reference established) and `unverifiable` (reference not established, or issuer/witness misbehaviour)?
 9. Does the threat model clearly separate evidence completeness (per identifier) from identity continuity (AT-05)?
 10. Which claims need an independent implementation or formal analysis (for example a TLA+ model of the store protocol, or a second verifier replaying `test-vectors/`) rather than more tests in this codebase?
+
+## 10. Reviewer checklist
+
+Each step should be done from the reviewer's own clone, without relying on this document's conclusions.
+
+1. Record the commit (`git log -1 --format=%H`), `node --version` and `npm --version`. Check that `git rev-parse 'v0.2.2^{}'` is `9098e4ce656e65564b07719ccaaf6c51a69acbee`.
+2. Run the eight commands in section 4. Record every exit code and the test counts. Restore `experiments/results/baseline.json` afterwards.
+3. Read `src/verifier.ts` `verifyPresentation`, steps 1 to 6. For each "claimed" item in section 3a, find the line that enforces it, or report that you cannot.
+4. Read `src/witness.ts`. List every public method and getter, and for each decide whether a fenced or stale instance can expose uncommitted or stale state through it. Compare with 10f (f) and F-10.
+5. Try to make the verifier return `complete` for a presentation that leaves out a record a trusted witness has cosigned, without breaking the stated assumptions. Treat AT-04b, AT-05 and the freshness window as known.
+6. Try to make one witness identity release two cosignatures on conflicting checkpoints while every instance uses one honest, linearizable store.
+7. Reproduce F-9 against the frozen v0.2.2 witness (the before tests). Check that the fix closes it in both modes. Then look for any other path to cross-type signature reuse (F-8): a message the witness key signs whose content a caller controls.
+8. Write a store adapter with real concurrency, or a TLA+/model-checked spec of `#commit`/`#isCurrent`. The store interface is synchronous, so any real database adapter changes it. Check whether the commit-before-release argument survives that change.
+9. Replay `test-vectors/vectors.json` with an independently written verifier, in another language if possible.
+10. Report each result as executed, inspected, inferred or not tested.
+

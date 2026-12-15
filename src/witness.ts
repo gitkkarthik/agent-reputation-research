@@ -179,7 +179,11 @@ export interface WitnessState {
   logs: { key: string; latest: CosignedCheckpoint; chain: string[] }[];
   seen: Checkpoint[];
   evidence: EquivocationProof[];
-  /** Witness signature over the canonical state without this field. Detects corruption and tampering. */
+  /**
+   * Witness signature over the canonical state without this field. Detects corruption and edits by
+   * anyone without the key. It does not detect an older genuine state (rollback): see MonotonicCounter
+   * and WitnessStateStore.
+   */
   signature: string;
 }
 
@@ -200,6 +204,20 @@ export function signWitnessState(body: UnsignedState, signer: WitnessSigner): Wi
 const isPlain = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype;
 
+/**
+ * Review finding F-9 (fixed after v0.2.2). Signatures carry no type tag (F-8), so one witness
+ * signature must never be valid as two kinds of message. The witness key signs checkpoint bodies
+ * (cosignatures) and state bodies. Each is held to its exact field set, and the two sets are
+ * disjoint, so no signed body can be both. Without this, an issuer could submit a checkpoint body
+ * that also carries every state field, and the cosignature would sign a forged witness state.
+ */
+const CHECKPOINT_BODY_FIELDS = ["head", "issuedAt", "issuer", "size", "subject"] as const;
+const WITNESS_STATE_FIELDS = ["evidence", "format", "logs", "seen", "signature", "stateSeq", "version", "witnessId"] as const;
+const hasExactFields = (o: object, fields: readonly string[]): boolean => {
+  const keys = Object.keys(o).sort();
+  return keys.length === fields.length && keys.every((k, i) => k === fields[i]);
+};
+
 /** Full validation of persisted witness state. Returns problems found; empty means valid. */
 export function validateWitnessState(state: unknown, expectedWitnessId: string): string[] {
   if (!isPlain(state)) return ["state is not an object"];
@@ -207,6 +225,7 @@ export function validateWitnessState(state: unknown, expectedWitnessId: string):
   if (st.format !== WITNESS_STATE_FORMAT || st.version !== WITNESS_STATE_VERSION) {
     return [`incompatible state format: ${String(st.format)} v${String(st.version)}`];
   }
+  if (!hasExactFields(st, WITNESS_STATE_FIELDS)) return ["state has missing or unexpected fields"]; // F-9
   if (!isHex(st.witnessId, 32)) return ["witnessId is malformed"];
   if (st.witnessId !== expectedWitnessId) return ["signing key does not match the witness identity in the state"];
   if (!Number.isSafeInteger(st.stateSeq) || st.stateSeq < 0) return ["stateSeq is malformed"];
@@ -586,6 +605,8 @@ export class Witness {
 
   #apply(cp: Checkpoint, extensionProof: string[]): Cosignature {
     if (!verifyCheckpoint(cp)) throw new WitnessRejection("malformed checkpoint or bad issuer signature");
+    // F-9: cosign exactly the five checkpoint fields, nothing else (no state change on refusal).
+    if (!hasExactFields(cp.body, CHECKPOINT_BODY_FIELDS)) throw new WitnessRejection("checkpoint body has fields other than issuer, subject, size, head and issuedAt");
     if (cp.body.issuedAt > this.clock() + this.maxClockSkewMs) throw new WitnessRejection("checkpoint is dated in the future");
     if (!Array.isArray(extensionProof) || !extensionProof.every((h) => isHex(h, 32))) {
       throw new WitnessRejection("malformed consistency proof");

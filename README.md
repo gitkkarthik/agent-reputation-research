@@ -1,6 +1,6 @@
 # agent-reputation-research
 
-A reference baseline and adversarial test suite for **reputation completeness** and **whitewashing** in agent reputation systems. **Version 0.2.2** (tag `v0.2.2`, commit `9098e4c`). `master` also carries one unreleased fix made after that tag, for stale witness lookups (VULN-I, AT-08g); see [`CHANGELOG.md`](CHANGELOG.md#unreleased). An experimental research artifact, not production software. All results come from an in-process simulation.
+A reference baseline and adversarial test suite for **reputation completeness** and **whitewashing** in agent reputation systems. **Version 0.2.2** (tag `v0.2.2`, commit `9098e4c`). `master` also carries unreleased fixes made after that tag: stale witness lookups (VULN-I, AT-08g), and review findings F-1 and F-9 (forged witness state); see [`CHANGELOG.md`](CHANGELOG.md#unreleased). An experimental research artifact, not production software. All results come from an in-process simulation.
 
 The question: when an agent (or the business behind it) shows you its reputation evidence, can it hide the bad records? And can it get rid of them by starting again under a new identity?
 
@@ -24,7 +24,7 @@ Design, invariants (I1 to I7) and the hash chain vs Merkle tree trade-off: [`doc
 
 ## Results
 
-| Test | Attack | `master` (v0.2.2 + unreleased VULN-I fix) |
+| Test | Attack | `master` (v0.2.2 + unreleased fixes) |
 |---|---|---|
 | AT-01 | Hide adverse records, or a whole issuer | Detected (`incomplete`) |
 | AT-02 | Drop a sequence number / rewrite an outcome | Detected (`incomplete`) |
@@ -34,6 +34,7 @@ Design, invariants (I1 to I7) and the hash chain vs Merkle tree trade-off: [`doc
 | AT-07 | Different-size equivocation (conflicting histories of different lengths) | Detected, portable proof |
 | AT-08 | Witness restarts empty or rolls back, then cosigns a fork | Detected while one trusted witness kept its state |
 | AT-08a–e | Restore witness with wrong key, corrupted state, old state; private key in state | Rejected (old state only with an external monotonic counter) |
+| F-9 | Turn a witness cosignature on a crafted checkpoint into a validly signed, forged witness state that erases its history | v0.2.2: accepted. Unreleased fix: exact field sets for cosigned checkpoint bodies and for state, so no signature is valid as both |
 | AT-08f | Cloned or concurrent instances of one witness cosign conflicting checkpoints | Refused when every instance shares one compare-and-swap state store; **not prevented with separate counters or stores** (limitation) |
 | AT-08g | An instance overtaken by another instance of the same witness answers lookups from its older state, hiding a newer committed checkpoint | Unreleased fix: with a shared store, an instance answers only while the store still holds the state it last committed or restored; otherwise no answer (`unverifiable` if that witness is needed). Simulated in memory only |
 | AT-09 | Quorum laundering: stale cosignatures counted for a newer statement | Detected: quorum counted per exact signed statement |
@@ -79,7 +80,11 @@ State integrity, rollback protection, concurrent-update protection, witness iden
 
 This needs the same thing as the fork protection: one shared store whose reads are linearizable. The in-memory store simulates that inside one process.
 
-Versions are tagged in git: `v0.1.0`, `v0.2.0`, `v0.2.1`, `v0.2.2`. There are no GitHub Releases. The VULN-I fix is not yet tagged.
+| | v0.2.2 accepted | `master` |
+|---|---|---|
+| F-9 (review finding) | A witness cosigned any checkpoint body, extra fields included. A size-0 checkpoint whose body also carried every state field gave a cosignature that was a valid witness-state signature. The forged empty state restored past the rollback counter, or loaded from a store its attacker could write, and the witness then cosigned a history it had refused | A witness cosigns only the five checkpoint fields, and state validation requires exactly the state fields. The two sets are disjoint. Signatures still carry no type tags (F-8) |
+
+Versions are tagged in git: `v0.1.0`, `v0.2.0`, `v0.2.1`, `v0.2.2`. There are no GitHub Releases. The VULN-I, F-1 and F-9 fixes are not yet tagged.
 
 ### Cost (RQ4)
 
@@ -97,11 +102,11 @@ Requires Node.js ≥ 22.18.0 (`.nvmrc`, `engines`, `engine-strict`; `npm test` c
 
 ```sh
 npm ci
-npm test             # 128 passing, 0 failing, 1 todo (AT-05 goal); 129 tests
+npm test             # 134 passing, 0 failing, 1 todo (AT-05 goal); 135 tests
 npm run typecheck
 npm run vectors      # regenerate test-vectors/vectors.json (deterministic)
 npm run bench:leakage  # rewrites the tracked experiments/results/baseline.json
-node scripts/mutation-v0.2.2.mjs   # each v0.2.2 and stale-lookup safeguard disabled in turn must break a test
+node scripts/mutation-v0.2.2.mjs   # each v0.2.2, stale-lookup, F-1 and F-9 safeguard disabled in turn must break a test
 ```
 
 ## Test vectors for independent implementations
@@ -131,7 +136,7 @@ src/
 tests/                 research suite, v0.2, v0.2.1 and v0.2.2 security suites, stale-lookup suite, before/after suites, vectors
 scripts/               vector generator, leakage benchmark, v0.2.2 (and stale-lookup) mutation check
 docs/                  protocol design, threat model, limitations, test index
-review/                probe for review-preparation finding F-1
+review/                probes for review findings F-1, F-9 and F-10
 ```
 
 ## Scope

@@ -26,6 +26,9 @@ const mutations = [
   ["overtaken instance still serves evidence", "this.#assertCurrent();\n    return [...this.evidenceByKey.values()];", "return [...this.evidenceByKey.values()];"],
   ["fenced instance still serves evidence (review finding F-1)", "this.#assertNotFenced(); // a fenced instance may hold evidence that was never committed", ""],
   ["overtaken instance still gossips", "    a.#assertCurrent(); // a stale instance would compare against an outdated history\n    b.#assertCurrent();\n", ""],
+  // Review finding F-9: forged witness state
+  ["witness cosigns checkpoint bodies with extra fields (F-9)", "if (!hasExactFields(cp.body, CHECKPOINT_BODY_FIELDS)) throw", "if (false) throw"],
+  ["state validation allows extra or missing fields (F-9)", "if (!hasExactFields(st, WITNESS_STATE_FIELDS)) return", "if (false) return"],
 ];
 
 const run = () => {

@@ -14,7 +14,19 @@ Fixed after review preparation (findings in `INDEPENDENT_REVIEW.md`):
 - F-1 (low): a fenced instance whose commit failed *before* the store write still matched the store, so `evidence()` and `seenCheckpoints()` answered from memory that was never committed. Both now refuse on a fenced instance, as `latest()`, `exportState()` and gossip already did. No verifier outcome depended on this: the verifier does not call these methods, and what they returned was self-verifying signed data. Regression test and mutation added.
 - F-2 to F-7 (documentation): README AT-03 no longer implies witness-state rollback is detected; I4 and the result statuses say `complete` is as of the reference checkpoint; limitation 10f says answers from different witnesses are not one snapshot; the threat-model header names the unreleased fix; the benchmark's overwrite of a tracked file and its untraceable recorded environment are stated; the v0.2 and v0.2.1 mutation tables are marked as manual runs with no script.
 
-Unchanged: without a `stateStore`, behaviour is exactly v0.2.1/v0.2.2. State, record, checkpoint and vector formats are unchanged; the v0.2 vectors regenerate byte for byte. No existing test was changed. AT-05 remains unresolved by design.
+- F-9 (medium), forged witness state. Signatures carry no type tag (F-8), and checkpoint bodies could carry extra fields. Any issuer key, even a new one, could submit a size-0 checkpoint whose body also held every witness-state field: an empty state with any `stateSeq`. The witness cosigned the body as given, and the body plus that cosignature passed `validateWitnessState`. The impact depended on the mode:
+  - Without a store, `Witness.restore` accepted it even with a rollback counter.
+  - With a store, `Witness.load` accepted it once someone with write access put it in the store record. The commitment is an unkeyed hash, so the attacker could compute it.
+  - Either way, the witness forgot the subject's history and evidence. It then cosigned a rewritten history that it had refused as equivocation.
+
+  Reproduced against the frozen v0.2.2 witness. Fix (in `src/witness.ts` only), two independent layers:
+  - A witness cosigns only a checkpoint body with exactly `issuer, subject, size, head, issuedAt`. Anything else is a `WitnessRejection` with no state change.
+  - `validateWitnessState` refuses a state whose fields are not exactly `format, version, witnessId, stateSeq, logs, seen, evidence, signature`.
+
+  The two field sets are disjoint, so one witness signature cannot be valid as both a cosignature and a state signature. Signatures still have no type tags; adding them would change every signature and the vectors. Before/after tests are in `tests/v0.2.2-state-forgery.test.ts`, plus two mutations. Not changed: a party who can write the store can still make an older *genuine* state current (limitation 10d c).
+- Still open: F-10 (low, availability). Lookups return the witness's internal objects, so an in-process caller that changes an answer can make the identity unrecoverable. Not fixed.
+
+Unchanged: without a `stateStore`, behaviour is exactly v0.2.1/v0.2.2, except that the F-9 field checks apply in both modes. Honest state, record, checkpoint and vector formats are unchanged, and the v0.2 vectors regenerate byte for byte. The verifier, `evidence.ts` and the frozen baselines are unchanged: the frozen v0.2.2 witness still shares `evidence.ts`, which is why the check lives in the witness. No existing test was changed. AT-05 remains unresolved by design.
 
 ## 0.2.2 (security remediation)
 
