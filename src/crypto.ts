@@ -41,13 +41,32 @@ function publicKeyFromHex(hex: string): KeyObject {
   });
 }
 
-/** Deterministic JSON: object keys sorted recursively. Signatures are computed over this. */
+/**
+ * Deterministic JSON used for signing. For the value types this project signs
+ * (plain objects, arrays, strings, booleans, null, safe integers) the output is the
+ * same as RFC 8785 (JCS): keys sorted by UTF-16 code units, ECMAScript number and
+ * string serialisation. Anything outside that subset is rejected rather than
+ * silently coerced, so a cross-language verifier never has to guess.
+ */
 export function canonicalize(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (value === null || typeof value === "boolean" || typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) throw new TypeError(`canonicalize: only safe integers are signed (got ${value})`);
+    return JSON.stringify(value);
+  }
   if (Array.isArray(value)) return `[${value.map(canonicalize).join(",")}]`;
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj).filter((k) => obj[k] !== undefined).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalize(obj[k])}`).join(",")}}`;
+  if (typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype) {
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj).filter((k) => obj[k] !== undefined).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalize(obj[k])}`).join(",")}}`;
+  }
+  throw new TypeError(`canonicalize: unsupported value of type ${typeof value}`);
+}
+
+const HEX = /^[0-9a-f]+$/;
+/** Strict lowercase hex of an exact byte length. Buffer.from(hex) silently truncates bad input; this does not. */
+export function isHex(value: unknown, bytes: number): value is string {
+  return typeof value === "string" && value.length === bytes * 2 && HEX.test(value);
 }
 
 export function sha256(data: string): string {
@@ -59,6 +78,7 @@ export function signObject(body: unknown, key: KeyObject): string {
 }
 
 export function verifyObject(body: unknown, signatureHex: string, publicKeyHex: string): boolean {
+  if (!isHex(signatureHex, 64) || !isHex(publicKeyHex, 32)) return false;
   try {
     return nodeVerify(
       null,

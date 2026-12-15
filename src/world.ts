@@ -39,9 +39,18 @@ export class World {
     for (const w of witnesses) {
       const k = `${w.id}|${issuer.id}|${subject}`;
       const from = this.published.get(k) ?? 0;
-      w.submit(cp, from === 0 ? [] : issuer.extensionProof(subject, from, cp.body.size));
+      w.submit(cp, issuer.extensionProof(subject, from, cp.body.size)); // from 0: full proof from genesis
       this.published.set(k, cp.body.size);
     }
+  }
+
+  /**
+   * Every issuer publishes its current checkpoint for the subject, including a signed,
+   * witnessed genesis checkpoint (size 0) where it holds no records. v0.2 requires this:
+   * an issuer the verifier has never seen a checkpoint from is unverifiable, not empty.
+   */
+  registerSubject(subject: string): void {
+    for (const issuer of this.issuers) this.publish(issuer, subject);
   }
 
   /** Issue n records with the given outcome and publish a checkpoint afterwards. */

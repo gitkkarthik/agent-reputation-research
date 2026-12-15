@@ -1,19 +1,27 @@
-# Limitations
+# Limitations (v0.2)
 
-These are deliberate and tested where possible. They define the research gaps.
+These are deliberate and are tested where possible. They define the research gaps. v0.2 is a research baseline, not production software.
 
-1. **Whitewashing (AT-05).** Completeness is per pairwise subject. A new identity starts with an empty, complete log. Fixing this without a global identifier needs something like a nullifier derived from a root identity that proves "same entity as before" without saying who. Open problem, Phase 2.
+1. **Whitewashing / identity abandonment (AT-05, invariant I7).** Completeness is per pairwise subject. An issuer will sign a genesis checkpoint for an identifier it has never seen, so a seller who abandons an identity starts again with a complete, clean, witnessed log. Sequence numbers, hash chains, witnesses and Merkle proofs do not help: they constrain one log, not which logs belong to one entity. A fix needs something like a nullifier derived from a root identity that proves "same entity as before" without revealing who, with Sybil resistance on the root itself. This is open research (Phase 2), the problem Friedman and Resnick described as the social cost of cheap pseudonyms.
 
-2. **Hidden logs (AT-04b).** If an issuer never shows the adverse log to any witness the verifier trusts, nothing detects it. Witnesses enforce consistency of what they see, not existence of what they don't.
+2. **Logs never shown to a trusted witness (AT-04b).** If an issuer keeps an adverse history private and shows only a clean, self-consistent history to every trusted witness, nothing detects it. Witnesses enforce consistency of what they see. v0.2 removes the worst case (withholding *every* checkpoint now fails closed, AT-06), but an issuer that lies consistently is indistinguishable from an honest one.
 
-3. **Collusion between issuer and holder.** If the issuer never logs the adverse event, no log design can find it. That's a question about issuer selection and trust policy, not cryptography.
+3. **Issuer–holder collusion.** If the issuer never logs the adverse event, no log design can find it. This is a question about issuer selection and trust policy, not cryptography.
 
-4. **Linear disclosure.** Proving completeness requires revealing every record. Presentations grow linearly (about 400 KB at 1,000 records) and the verifier sees full history within scope.
+4. **Witness collusion and state loss.** `≥ threshold` colluding trusted witnesses can cosign a fork. If every trusted witness loses state, a fork is accepted (AT-08 limitation test). Witness diversity and persistence are assumptions.
 
-5. **Lookup privacy.** Witnesses see who checks whom. CONIKS-style VRF indexing and private lookups are the obvious starting point.
+5. **Lookup privacy.** Witnesses see who checks whom, per lookup (RQ3). Witnesses also hold per-subject chains of record hashes. CONIKS-style VRF indexing and private lookups are the starting points, and none is implemented.
 
-6. **Hash chain, not Merkle tree.** Extension proofs are linear in the number of new records. A Merkle log (as in Certificate Transparency) gives logarithmic consistency proofs; this baseline favours readability.
+6. **Linear disclosure and proofs.** Proving completeness requires revealing every record (about 410 KB at 1,000 records). Consistency proofs and witness storage are linear in history length because the baseline keeps a hash chain. An RFC 9162-style Merkle tree would make consistency proofs logarithmic but would not reduce disclosure. Zero-knowledge presentation is out of scope for v0.2.
 
-7. **Witness gossip is pairwise and same-size only.** Forks at different sizes are caught when a witness checks an extension, not by gossip.
+7. **Equivocation proofs for different sizes carry the larger chain.** They contain record hashes (not records), linear in size.
 
-8. **Disputes are not modelled.** An adverse record is final in this baseline. Dispute and correction states belong in separate adjudication evidence, not in the log.
+8. **Gossip is pairwise and on demand.** There is no gossip schedule, network transport or monitor. Detection happens when someone runs `gossip` or a verifier queries witnesses with conflicting views.
+
+9. **Disputes are not modelled.** An adverse record is final in this baseline. Dispute and correction states belong in separate adjudication evidence.
+
+10. **No key rotation or revocation for issuers or witnesses.** A compromised issuer key can sign anything (assumption 1).
+
+11. **Clock dependence.** Freshness relies on loosely synchronised clocks (assumption 5).
+
+12. **Simulation only.** Issuers, witnesses and verifiers run in one process. There is no network protocol, transport security, rate limiting or storage engine.

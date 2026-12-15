@@ -4,7 +4,7 @@
   "rows": [
     {
       "records": 11,
-      "msPerVerify": 2.95,
+      "msPerVerify": 4.22,
       "presentationBytes": 4348,
       "witnessLookupsPerVerify": 6,
       "witnessesLearnRequesterAndSubject": true,
@@ -13,7 +13,7 @@
     },
     {
       "records": 105,
-      "msPerVerify": 16.9,
+      "msPerVerify": 18.49,
       "presentationBytes": 41515,
       "witnessLookupsPerVerify": 6,
       "witnessesLearnRequesterAndSubject": true,
@@ -22,7 +22,7 @@
     },
     {
       "records": 1050,
-      "msPerVerify": 134.65,
+      "msPerVerify": 165.97,
       "presentationBytes": 418910,
       "witnessLookupsPerVerify": 6,
       "witnessesLearnRequesterAndSubject": true,

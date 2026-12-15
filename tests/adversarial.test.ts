@@ -30,8 +30,12 @@ describe("control cases", () => {
     assert.deepEqual(r.summary, { positive: 40, adverse: 3 });
   });
 
-  test("subject with no records anywhere is complete and empty", () => {
+  // v0.2: an empty history is only complete with a signed, witnessed genesis checkpoint
+  // from every accepted issuer (I2). The v0.1 behaviour (no checkpoint = empty) is kept
+  // as a vulnerability demonstration in tests/vulnerabilities-v0.1.test.ts.
+  test("new subject with a witnessed genesis checkpoint from every issuer is complete and empty", () => {
     const w = new World();
+    w.registerSubject("pair:new:buyer-1");
     const r = verifyPresentation({ subject: "pair:new:buyer-1", records: [] }, w.policy());
     assert.equal(r.status, "complete");
     assert.deepEqual(r.summary, { positive: 0, adverse: 0 });
@@ -80,6 +84,7 @@ describe("AT-02 missing or altered sequence", () => {
 describe("AT-03 stale checkpoint", () => {
   test("replaying a checkpoint from before the adverse records is rejected", () => {
     const w = new World();
+    w.registerSubject(SELLER); // v0.2: payco must attest an empty log explicitly
     w.issueMany("delivery-co", SELLER, 15, "positive");
     const oldCheckpoint = w.issuer("delivery-co").checkpoint(SELLER);
     const oldRecords = w.issuer("delivery-co").recordsFor(SELLER);
@@ -124,6 +129,7 @@ describe("AT-04 issuer equivocation", () => {
   test("split view (adverse log to one witness, clean log to others) is detected", () => {
     const w = new World();
     const subject = "pair:seller-B:buyer-1";
+    w.registerSubject(subject); // v0.2: payco must attest an empty log explicitly
     const honest = w.issuer("delivery-co");
     // Same signing key, separate log: the issuer keeps a second, clean history.
     const shadow = new Issuer("delivery-co", { seed: "issuer:delivery-co", clock: w.clock });
@@ -150,6 +156,7 @@ describe("AT-04 issuer equivocation", () => {
     // the baseline cannot know the adverse records exist. Recorded as a known gap.
     const w = new World();
     const subject = "pair:seller-C:buyer-1";
+    w.registerSubject(subject); // honest genesis everywhere; the issuer then logs only its clean history
     const shadow = new Issuer("delivery-co", { seed: "issuer:delivery-co", clock: w.clock });
     shadow.issue({ subject, context: "grocery", claimType: "fulfilment", outcome: "positive" });
     w.publish(shadow, subject);
@@ -164,9 +171,12 @@ describe("AT-05 identity abandonment (whitewashing)", () => {
 
   function abandoned(): World {
     const w = new World();
+    w.registerSubject(OLD);
     w.issueMany("payco", OLD, 40, "positive");
     w.issueMany("delivery-co", OLD, 3, "adverse");
-    // Seller A walks away from OLD and starts again under NEW.
+    // Seller A walks away from OLD and starts again under NEW. Issuers will sign a
+    // genesis checkpoint for a pairwise id they have never seen: that is the whitewash.
+    w.registerSubject(NEW);
     w.issueMany("payco", NEW, 5, "positive");
     return w;
   }
