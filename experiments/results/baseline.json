@@ -1,0 +1,33 @@
+{
+  "node": "v22.23.5",
+  "note": "Timing varies by machine; leakage fields do not.",
+  "rows": [
+    {
+      "records": 11,
+      "msPerVerify": 2.95,
+      "presentationBytes": 4348,
+      "witnessLookupsPerVerify": 6,
+      "witnessesLearnRequesterAndSubject": true,
+      "distinctRequestersSeenByEachWitness": 5,
+      "verifierLearnsExactRecordCount": true
+    },
+    {
+      "records": 105,
+      "msPerVerify": 16.9,
+      "presentationBytes": 41515,
+      "witnessLookupsPerVerify": 6,
+      "witnessesLearnRequesterAndSubject": true,
+      "distinctRequestersSeenByEachWitness": 5,
+      "verifierLearnsExactRecordCount": true
+    },
+    {
+      "records": 1050,
+      "msPerVerify": 134.65,
+      "presentationBytes": 418910,
+      "witnessLookupsPerVerify": 6,
+      "witnessesLearnRequesterAndSubject": true,
+      "distinctRequestersSeenByEachWitness": 5,
+      "verifierLearnsExactRecordCount": true
+    }
+  ]
+}
